@@ -1628,7 +1628,9 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
     no-op (returns the stored record marked already-delivered) unless
     `force` is set for an explicit operator replay.
     """
-    run_dir = Path(run_dir)
+    from codatiel_i2 import scope
+    state = scope.configured_state()
+    run_dir = scope.checked_run(state, run_dir) if state else Path(run_dir)
     run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     # IDENTITY-01: verify the bound (repo, PR, SHAs, run) identity
     # before anything is rendered or sent. A caller label may only
@@ -1680,12 +1682,9 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
                    "preview": True, "transport_receipt": transport(to, subj, text, html_body)}
         write_json(run_dir / "preview.json", preview)
         return preview
-    from codatiel_i2 import operator_config as oc, scope
-    import os
-    state = oc.state_dir_from_env()
-    if not state and os.getenv("CODATIEL_MANAGED") == "1":
-        raise ValueError("Cannot verify email permissions without the managed state directory")
-    if state and scope.managed(state):
+    if state:
+        if force:
+            raise ValueError("Managed delivery cannot override recipient receipts")
         if not _ident or not scope.permits(state, _ident["repo_slug"], "email",
                                            recipients=to, sender=sender):
             raise ValueError("Email disabled for this repository or recipient")
@@ -1730,21 +1729,12 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
         t, sender, s, b, h))
     try:
         if transport is None:
-            # SMTP2GO aggregate counts cannot identify the failed address.
-            # Send and journal separately so a retry skips proven acceptances.
-            receipts = []
-            for address in to:
-                key = _hashlib.sha256(json.dumps(
-                    [via, sender, address, subj, body_sha256, html_sha256]).encode()).hexdigest()
-                receipt_path = run_dir / f"mail-{key}.json"
-                proof = scope.read(receipt_path)
-                if force or not _receipt_delivered(proof):
-                    if state and scope.managed(state) and not scope.permits(
-                            state, _ident["repo_slug"], "email", recipients=to, sender=sender):
-                        raise ValueError("Email permission changed")
-                    proof = send([address], subj, text, html_body)
-                    scope.write(receipt_path, proof)
-                receipts.append(proof)
+            from codatiel_i2 import mail_delivery
+            receipts = mail_delivery.deliver(
+                state, run_dir, _ident, record, send, _receipt_delivered, context,
+                _model if text_body is None else None, existing)
+            if all(r.get("previously_accepted") for r in receipts):
+                record["delivery"] = "already-delivered"
             accepted = sum(_receipt_delivered(r) for r in receipts)
             receipt = receipts[0] if len(receipts) == 1 else {
                 "parsed": True, "succeeded": accepted, "failed": len(to) - accepted,

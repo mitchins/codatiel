@@ -19,6 +19,8 @@
 <label>Critical threshold (above the warning threshold, up to 1)
 <input type="text" name="critical_frac" value="{{ vals["critical_frac"] }}"></label>
 <label><input type="checkbox" name="pause_reviews"{% if checked.get("pause_reviews") %} checked{% endif %}> Pause reviews</label>
+<input type="hidden" name="publication_controls" value="1">
+<label><input type="checkbox" name="pause_publication"{% if checked.get("pause_publication") %} checked{% endif %}> Pause all publishing (GitHub and email)</label>
 <label><input type="checkbox" name="pause_github_comments"{% if checked.get("pause_github_comments") %} checked{% endif %}> Pause GitHub comments</label>
 <label><input type="checkbox" name="email_enabled"{% if checked.get("email_enabled") %} checked{% endif %}> Allow email</label>
 <label><input type="checkbox" name="email_on_complete"{% if checked.get("email_on_complete") %} checked{% endif %}> Send a digest after review</label>

@@ -101,6 +101,8 @@ def parse_settings_form(form: dict[str, list[str]]
     for key in ("pause_reviews", "pause_github_comments",
                 "email_enabled", "email_on_complete"):
         patch[key] = key in form
+    if "publication_controls" in form or "pause_publication" in form:
+        patch["pause_publication"] = "pause_publication" in form
     if "notify_to" in first:
         patch["notify_to"] = [a.strip() for a in first["notify_to"].split(",")
                               if a.strip()]
@@ -201,14 +203,16 @@ def _check_csrf(app: FastAPI, token: str) -> bool:
     return False
 
 
-_CHECKBOXES = ("pause_reviews", "pause_github_comments",
+_CHECKBOXES = ("pause_publication", "pause_reviews", "pause_github_comments",
                "email_enabled", "email_on_complete")
-_CHECKBOX_DEFAULTS = {"pause_reviews": False,
+_CHECKBOX_DEFAULTS = {"pause_publication": False, "pause_reviews": False,
                       "pause_github_comments": True,
                       "email_enabled": True, "email_on_complete": True}
 
 
 def _saved_checked(settings: dict[str, Any]) -> dict[str, bool]:
+    if settings.get("pause_publication") is None:
+        settings = {**settings, "pause_publication": settings.get("pause_github_comments", False)}
     return {name: bool(settings.get(name, _CHECKBOX_DEFAULTS[name]))
             for name in _CHECKBOXES}
 
@@ -338,11 +342,12 @@ def create_app(state_dir: Path | str) -> FastAPI:
             target = scope.destination(state)
             scan = {**scope.read(state / "scan.json", {}), **target}
             scan["paused"] = settings.pause_reviews
-            if settings.pause_publication or (settings.present and settings.pause_github_comments):
+            if scope.publication_paused(settings) or (settings.present and settings.pause_github_comments):
                 scan["comments"] = False
-            if settings.pause_publication or not opcfg.email_sending_allowed(settings):
+            if scope.publication_paused(settings) or not opcfg.email_sending_allowed(settings):
                 scan["transport"] = "off"
             groups = scope.groups(state, target=target)
+            scan["email_granted"] = any(r["email"] for g in groups for r in g["repos"])
             if (state / "inventory.error").exists():
                 issue = "GitHub access could not be confirmed. Work is on hold."
             elif not groups and scope.managed(state):

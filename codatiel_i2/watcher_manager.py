@@ -462,9 +462,7 @@ class Manager:
         # here (not just at discovery) because rows queued before the
         # pause would otherwise still drain via the backlog.
         paused = set(self.store.paused_repos())
-        backlog = [b for b in
-                   self.store.queued_pairs(self.cfg.per_poll_cap)
-                   if b["repo"] in repos and b["repo"] not in paused]
+        backlog = self.store.queued_pairs(self.cfg.per_poll_cap, allowed_repos=set(repos) - paused)
         todo: list[tuple[str, int, str, str]] = [
             (b["repo"], b["pr"], b["base"], b["head"]) for b in backlog]
         for repo, vpr in pairs:

@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from codatiel_i2 import scope
 from codatiel_i2.core import coverage as coverage_mod
 from codatiel_i2.core import diff as diff_mod
 
@@ -36,7 +37,7 @@ def _queued_extra_for(store, repo, number):
     qb = (cp or {}).get("queued_base") or ""
     if qh:
         return {"queued_remaining": {"base": qb, "head": qh},
-                "note": "queued head observed during explicit review; informational only — does not guarantee durable pending work or eventual processing; not auto-run from CLI (see issue #16)"}
+                "note": "Queued revision retained for the next worker scan."}
     return {}
 
 
@@ -152,7 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     events.add_argument("op", choices=["enable", "ingest", "status",
                                        "dashboard", "reset-spend", "recover",
                                        "review", "resume-semdup",
-                                       "bind-identity", "github-arm",
+                                       "bind-identity", "adopt-history", "github-arm",
                                        "github-publish"],
                         help="enable: watermark + grandfather open PRs (no "
                              "inference); ingest: process one webhook payload; "
@@ -178,6 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="ingest: X-Hub-Signature-256 value")
     events.add_argument("--pr", default="",
                         help="review: explicit PR number re-drive")
+    events.add_argument("--repo-id", type=int, help="adopt-history: verified numeric GitHub repository ID")
     events.add_argument("--repo", default="",
                         help="resume-semdup: owner/name under review")
     events.add_argument("--head", default="",
@@ -283,7 +285,10 @@ def main(argv: list[str] | None = None) -> int:
                                               "needs_attention", "posted", "complete") else 1
     if args.cmd == "semdup":
         from codatiel_i2.semdup_dev import cli_ops as semdup_ops
-        if args.op == "config-check":
+        if args.op != "config-check" and scope.configured_state():
+            payload = {"status": "failed", "stage": "config",
+                       "error": "Use the managed event worker for duplicate-code checks."}
+        elif args.op == "config-check":
             payload = semdup_ops.cmd_config_check(args)
         elif args.op == "build-base":
             payload = semdup_ops.cmd_build_base(args)
@@ -358,7 +363,7 @@ def cmd_watcher(args: Any) -> dict:
 
     op = args.op
     cfg, state_path, interval = watcher_config_from_env(args)
-    if os.getenv("CODATIEL_MANAGED") == "1" and op != "status":
+    if scope.configured_state() and op != "status":
         return {"status": "failed", "stage": "config",
                 "error": "Managed installations use the event worker only."}
     if op == "activate":
@@ -829,6 +834,8 @@ def cmd_scan(args) -> dict:
         repo_label = str(Path(args.repo_root).resolve())
         diff_repo = Path(args.repo_root)
     elif args.repo and args.pr:
+        if scope.configured_state():
+            return {"status": "failed", "error": "Use the managed event worker for GitHub scans."}
         ws = workspace_mod.prepare_github_workspace(args.repo, int(args.pr), work_root)
         repo_label = args.repo
         diff_repo = Path(ws.head_dir) if ws.status == "ready" else Path(".")
@@ -919,6 +926,8 @@ def cmd_index(args) -> dict:
 
 
 def cmd_tail(args) -> dict:
+    if scope.configured_state():
+        return {"status": "failed", "error": "Use the managed event worker for GitHub scans."}
     from codatiel_i2.github import tailer as tailer_mod
 
     prs, error = tailer_mod.discover_prs(args.repo, args.limit)
@@ -948,8 +957,7 @@ def cmd_review(args) -> dict:
     backends through providers (credentials required). Anything else fails
     loudly: no static fallback.
     """
-    import os
-    if os.getenv("CODATIEL_MANAGED") == "1":
+    if scope.configured_state():
         return {"status": "failed", "stage": "config",
                 "error": "Use events review with a monitored repository and verified PR head."}
     from codatiel_i2 import providers as providers_mod
@@ -1135,10 +1143,20 @@ def cmd_events(args) -> dict:
         store = store_mod.Store(cfg.state_dir / "events.sqlite")
     except store_mod.StoreError as exc:
         return {"status": "failed", "stage": "store", "error": str(exc)}
+    worker_lock = None
     try:
         op = args.op
+        if (scope.managed(cfg.state_dir) and op in ("review", "recover", "ingest", "resume-semdup", "adopt-history")
+                and not getattr(args, "scan_grant", None)):
+            import fcntl
+            worker_lock = (cfg.state_dir / "poll.lock").open("a")
+            try:
+                fcntl.flock(worker_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {"status": "failed", "stage": op,
+                        "error": "Stop the poll worker before manually running event work."}
         if (op in ("review", "ingest", "github-publish", "resume-semdup")
-                and os.getenv("CODATIEL_MANAGED") == "1" and not os.getenv("GH_TOKEN")
+                and scope.managed(cfg.state_dir) and not os.getenv("GH_TOKEN")
                 and os.getenv("GITHUB_APP_ID") and os.getenv("GITHUB_INSTALLATION_ID")):
             from codatiel_i2.github.app_auth import AppAuth
             try:
@@ -1198,7 +1216,6 @@ def cmd_events(args) -> dict:
                 return {"status": "failed", "stage": "review",
                         "error": "--pr must be numeric"}
             repo = (args.repo or cfg.repos[0]).strip()
-            from codatiel_i2 import scope
             if repo not in cfg.repos or not scope.permits(cfg.state_dir, repo):
                 return {"status": "failed", "stage": "review", "error": "Review permission denied"}
             cp = store.checkpoint_get(repo, number)
@@ -1215,7 +1232,7 @@ def cmd_events(args) -> dict:
                                  "event first"}
             if cp.get("status") not in ("interrupted", "failed",
                                         "reviewed", "grandfathered",
-                                        "draft", "deferred"):
+                                        "draft", "deferred", "inconclusive"):
                 return {"status": "failed", "stage": "review",
                         "error": f"PR status {cp.get('status')!r} is not "
                                  "explicitly re-drivable"}
@@ -1227,19 +1244,21 @@ def cmd_events(args) -> dict:
                 base = (args.base or "").strip().lower() or None
                 from codatiel_i2 import event_pipeline as _pm
                 target_base = None
-                if os.getenv("CODATIEL_MANAGED") == "1":
-                    from codatiel_i2.github.comments import get_pr_live
-                    try:
-                        live = get_pr_live(repo, number)
-                    except RuntimeError:
-                        live = {}
-                    if (live.get("state") != "open" or live.get("draft") or live.get("merged")
-                            or not scope.matches_repo(cfg.state_dir, repo, live.get("repo_id"))
-                            or live.get("head_sha") != head or not live.get("base_sha")):
+                expected = scope.grant(cfg.state_dir, repo)
+                if scope.managed(cfg.state_dir):
+                    live = scope.live_pr(cfg.state_dir, repo, number, head)
+                    if not live:
                         return {"status": "failed", "stage": "review",
                                 "error": "Cannot confirm an open, ready PR at this commit."}
                     live_head = head
                     target_base = live["base_sha"]
+                    pending = store.pending_verification(repo, number, head)
+                    if pending:
+                        ev = {"delivery_id": pending["delivery_id"], "repo": repo,
+                              "event": "pull_request", "pr_number": number, "head_sha": head,
+                              "base_sha": target_base, "draft": False, "closed": False}
+                        row = _pm.process_event(cfg=cfg, store=store, ev=ev)
+                        return {"status": "completed" if row["decision"] == "completed" else "skipped", **row}
                 else:
                     live_head = _pm.get_live_head(repo, number)
                 head_norm = head.strip()
@@ -1267,7 +1286,12 @@ def cmd_events(args) -> dict:
                             "error": err}
                 anchor = (cp.get("last_reviewed_head")
                           or cp.get("baseline_head") or "")
-                if target_base and (anchor == head or base == target_base):
+                if target_base and (anchor == head or base == target_base
+                                    or cp.get("status") != "reviewed"
+                                    or cp.get("last_result") == "inconclusive"
+                                    or not cp.get("last_reviewed_head")
+                                    or cp.get("last_reviewed_base") != target_base
+                                    or access.ancestor(anchor, head) is not True):
                     anchor = ""
                 use_base = base or anchor or target_base or head
                 if target_base and use_base not in (anchor, target_base):
@@ -1313,10 +1337,11 @@ def cmd_events(args) -> dict:
                                 f"(ledger ${_spent['codatiel_ledger_usd']:.4f} "
                                 f"on {_today}); re-drive refused"),
                         }
-                if not scope.permits(cfg.state_dir, repo):
+                if (not scope.permits(cfg.state_dir, repo)
+                        or scope.grant(cfg.state_dir, repo) != expected):
                     return {"status": "failed", "stage": "review", "error": "Review permission changed"}
                 claim = store.claim_for_review(repo, number, base=use_base,
-                                               head=head, now=cfg.clock())
+                                               target_base=target_base, head=head, now=cfg.clock())
                 if claim != "claimed":
                     return {"status": "queued", "decision": "queued",
                             "reason": f"claim returned {claim}"}
@@ -1329,14 +1354,15 @@ def cmd_events(args) -> dict:
                               delivery_id=_explicit_did)
                 transport = os.environ.get(
                     "CODATIEL_EVENTS_TRANSPORT", "fixture")
-                result = _pm.run_review_for_range(
-                    cfg=cfg, repo=repo, pr=number, base=use_base,
-                    head=head,
-                    kind=("incremental" if anchor else "full"),
-                    repo_path=access.path,
-                    runs_root=cfg.state_dir / "runs",
-                    work_root=cfg.state_dir / "work",
-                    delivery_id=_explicit_did)
+                with scope.inference(cfg.state_dir, repo, expected):
+                    result = _pm.run_review_for_range(
+                        cfg=cfg, repo=repo, pr=number, base=use_base,
+                        head=head,
+                        kind=("incremental" if anchor else "full"),
+                        repo_path=access.path,
+                        runs_root=cfg.state_dir / "runs",
+                        work_root=cfg.state_dir / "work",
+                        delivery_id=_explicit_did)
                 cost = result.get("cost_usd")
                 unknown = bool(result.get("cost_unknown")) or cost is None
                 store.settle(cfg.reserve_usd,
@@ -1347,7 +1373,9 @@ def cmd_events(args) -> dict:
                 # inference. Spend is real and stays settled; a stale
                 # run records evidence but never seals, publishes, or
                 # overwrites the checkpoint.
-                _live_after = (_pm.get_live_head(repo, number) or "").strip()
+                _live_after = ((scope.live_pr(cfg.state_dir, repo, number, head,
+                                              base=target_base) or {}).get("head_sha", "")
+                               if target_base else (_pm.get_live_head(repo, number) or "").strip())
                 _head_norm = (head or "").strip()
                 _live_ok = (_live_after.lower() == _head_norm.lower()
                             or (not _live_after and not target_base))
@@ -1383,6 +1411,18 @@ def cmd_events(args) -> dict:
                     except store_mod.StoreError as exc:
                         return {"status": "failed", "stage": "review",
                                 "error": str(exc)}
+                    if (_owned_now and target_base and not _live_after
+                            and result["status"] in ("complete", "inconclusive")):
+                        pending = {"paid_at": cfg.clock(), "grant": expected,
+                                   "target": target_base, "anchor": cp.get("last_reviewed_head") or "",
+                                   "base": use_base, "result": result,
+                                   "kind": "incremental" if anchor else "full",
+                                   "info": {k: info[k] for k in ("diff_sha", "files")}}
+                        row = store.delivery_record(delivery_id=_explicit_did, event_type="explicit_review",
+                            action="redrive", repo=repo, pr=number, head_sha=head,
+                            decision="skipped:verification_pending", reason="Paid review awaiting verification",
+                            cost_usd=None if unknown else cost, detail={"pending": pending}, now=cfg.clock())
+                        return {"status": "skipped", **row}
                     try:
                         _record_explicit_superseded(
                             store, cfg, repo, number, head, cost, unknown,
@@ -1457,7 +1497,7 @@ def cmd_events(args) -> dict:
                 if _queued3:
                     _qb3, _qh3 = _queued3
                     extra3["queued_remaining"] = {"base": _qb3, "head": _qh3}
-                    extra3["note"] = "queued head was cleared on successful completion; informational only — does not guarantee durable pending work or eventual processing; not auto-run from CLI (see issue #16)"
+                    extra3["note"] = "Queued revision retained for the next worker scan."
                 return {"status": (result["status"]
                                    if result["status"] in
                                    ("complete", "incomplete",
@@ -1470,7 +1510,6 @@ def cmd_events(args) -> dict:
                 return {"status": "failed", "stage": "review",
                         "error": str(exc)}
         if op == "resume-semdup":
-            from codatiel_i2 import scope
             if args.repo not in cfg.repos or not scope.permits(cfg.state_dir, args.repo):
                 return {"status": "failed", "stage": "resume-semdup", "error": "Review permission denied"}
             # Operator-approved continuation: rerun ONLY the semdup
@@ -1488,15 +1527,58 @@ def cmd_events(args) -> dict:
                 return {"status": "failed", "stage": "resume-semdup",
                         "error": "--pr must be numeric"}
             try:
-                return {"status": "ok",
-                        **pipe_mod.resume_semdup(
-                            cfg=cfg, repo=args.repo.strip(), pr=number,
-                            base=args.base.strip(), head=args.head.strip(),
-                            run_dir=args.run_dir.strip(),
-                            ceiling_usd=args.ceiling)}
-            except store_mod.StoreError as exc:
+                repo, base, head = args.repo.strip(), args.base.strip(), args.head.strip()
+                run = args.run_dir.strip()
+                managed = scope.managed(cfg.state_dir)
+                expected = scope.grant(cfg.state_dir, repo)
+                if managed:
+                    from codatiel_i2 import review_identity
+                    import math
+                    run = str(scope.checked_run(cfg.state_dir, run))
+                    ident = review_identity.require_bound(Path(run), None)
+                    if (not ident or (ident["repo_slug"], ident["pr_number"], ident["base_sha"],
+                                      ident["head_sha"]) != (repo, number, base, head)
+                            or not scope.live_pr(cfg.state_dir, repo, number, head)):
+                        raise ValueError("Cannot verify this run against the selected repository and PR")
+                    totals = store.spend_totals()
+                    if (not math.isfinite(args.ceiling) or args.ceiling > cfg.whole_pr_ceiling_usd
+                            or totals["settled_usd"] + totals["reserved_usd"] + args.ceiling > cfg.spend_cap_usd):
+                        raise ValueError("Continuation exceeds the configured budget")
+                    if cfg.daily_cap_usd is not None:
+                        day = time.strftime("%Y-%m-%d", time.gmtime(cfg.clock()))
+                        if opcfg_mod.spend_on_day(store, day)["codatiel_ledger_usd"] + args.ceiling > cfg.daily_cap_usd:
+                            raise ValueError("Continuation exceeds the daily budget")
+                    access, error = pipe_mod.resolve_access(cfg, repo)
+                    if access is None:
+                        raise ValueError(error)
+                    cfg.repo_paths = {repo: str(access.path)}
+                    if not scope.permits(cfg.state_dir, repo) or scope.grant(cfg.state_dir, repo) != expected:
+                        raise ValueError("Review permission changed")
+                    holder = "resume-" + uuid.uuid4().hex
+                    store.reserve(args.ceiling, holder=holder, repo=repo, pr=number,
+                                  head_sha=head, delivery_id=holder)
+                with scope.inference(cfg.state_dir, repo, expected):
+                    outcome = pipe_mod.resume_semdup(cfg=cfg, repo=repo, pr=number,
+                                base=base, head=head, run_dir=run, ceiling_usd=args.ceiling)
+                if managed:
+                    cost = None if outcome.get("spend_unknown") else outcome.get("new_spend_usd")
+                    if outcome.get("stage") in ("config", "identity", "repo_access"):
+                        cost = 0.0
+                    store.settle(args.ceiling, cost, holder=holder)
+                    store.delivery_record(delivery_id=holder, event_type="resume-semdup",
+                        action="resume", repo=repo, pr=number, head_sha=head,
+                        decision="resumed" if outcome.get("status") == "ok" else "failed",
+                        reason="Operator continuation", cost_usd=cost, now=cfg.clock())
+                return outcome
+            except (store_mod.StoreError, ValueError, OSError, opcfg_mod.OperatorConfigError) as exc:
                 return {"status": "failed", "stage": "resume-semdup",
                         "error": str(exc)}
+        if op == "adopt-history":
+            from codatiel_i2.mail_delivery import adopt_history
+            try:
+                return adopt_history(store, args.repo, args.repo_id)
+            except (ValueError, OSError, store_mod.StoreError) as exc:
+                return {"status": "failed", "stage": op, "error": str(exc)}
         if op == "bind-identity":
             # Operator attestation for a legacy run dir: binds (repo,
             # PR, SHAs, run) only when the reviews table corroborates
@@ -1578,10 +1660,13 @@ def cmd_events(args) -> dict:
                 return {"status": "failed", "stage": "github-publish",
                         "error": "github-publish needs --run-dir"}
             try:
+                run = args.run_dir.strip()
+                if scope.managed(cfg.state_dir):
+                    run = str(scope.checked_run(cfg.state_dir, run))
                 pub = comments_mod.post_review_comment(
-                    run_dir=args.run_dir.strip(), store=store,
+                    run_dir=run, store=store,
                     superseded_by=args.superseded_by)
-            except store_mod.StoreError as exc:
+            except (store_mod.StoreError, ValueError, OSError) as exc:
                 return {"status": "failed", "stage": "github-publish",
                         "error": str(exc)}
             ok = pub.get("outcome") == "posted"
@@ -1609,6 +1694,8 @@ def cmd_events(args) -> dict:
             if ev is None:
                 return {"status": "failed", "stage": "normalize",
                         "error": err}
+            if getattr(args, "scan_grant", None):
+                ev["_grant"] = args.scan_grant
             if ev["repo"] not in cfg.repos:
                 return {"status": "failed", "stage": "config",
                         "error": f"repo {ev['repo']!r} not in configured "
@@ -1702,6 +1789,8 @@ def cmd_events(args) -> dict:
                 "error": f"unknown op {op!r}"}
     finally:
         store.close()
+        if worker_lock:
+            worker_lock.close()
 
 
 if __name__ == "__main__":

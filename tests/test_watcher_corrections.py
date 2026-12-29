@@ -847,8 +847,7 @@ def test_explicit_stale_surfaces_queued_without_autorun(
 
 def test_explicit_success_reports_queued_via_sealed(
         tmp_path, monkeypatch, two_commit_repo):
-    """Successful explicit review must report queued head from sealed return,
-    not from checkpoint after clear (which would be empty)."""
+    """An explicit review reports the queued head and leaves it for the worker."""
     from codatiel_i2 import cli as cli_mod
     from codatiel_i2 import event_pipeline as P
     repo = two_commit_repo
@@ -872,8 +871,8 @@ def test_explicit_success_reports_queued_via_sealed(
         assert out["decision"] == "completed", out
         # queued head is reported via sealed return, not lost after clear
         assert out.get("queued_remaining") == {"base": repo["base_sha"], "head": "c" * 40}
-        # stored queue is cleared as intended (automatic drain path would handle next)
         cp = store.checkpoint_get("o/r", 10)
-        assert cp["queued_head"] == ""
+        assert cp["queued_head"] == "c" * 40
+        assert cp["queued_base"] == repo["base_sha"]
     finally:
         store.close()

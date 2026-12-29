@@ -90,7 +90,8 @@ def pulls(state, item):
             seen.add(pr["number"])
             yield {"repo": repo, "id": item["id"], "pr": pr["number"],
                    "head": head, "base": base, "draft": pr["draft"],
-                   "created": pr["created_at"], "branch": pr["head"]["ref"]}
+                   "created": pr["created_at"], "updated": pr.get("updated_at"),
+                   "branch": pr["head"]["ref"]}
         if len(rows) < 100:
             return
         page += 1
@@ -99,10 +100,11 @@ def pulls(state, item):
 def ingest(state, row):
     repo, number, head = row["repo"], row["pr"], row["head"]
     live = api(f"/repos/{repo}/pulls/{number}")
+    if live["number"] != number or live["base"]["repo"]["id"] != row["id"]:
+        raise ValueError("PR identity changed during scan")
     if (live["state"] != "open" or live["head"]["sha"] != head
-            or live["base"]["sha"] != row["base"] or live["draft"] != row["draft"]
-            or live["number"] != number or live["base"]["repo"]["id"] != row["id"]):
-        raise ValueError("PR changed during scan")
+            or live["base"]["sha"] != row["base"] or live["draft"] != row["draft"]):
+        return {"status": "skipped", "decision": "changed-during-scan"}
     delivery = row["delivery_id"]
     with tempfile.NamedTemporaryFile(mode="w") as f:
         json.dump({"repository": {"full_name": repo}, "action": "synchronize",
@@ -110,6 +112,7 @@ def ingest(state, row):
         f.flush()
         args = cli.build_parser().parse_args(["events", "ingest", "--payload", f.name,
                                                "--delivery-id", delivery])
+        args.scan_grant = tuple(row["grant"])
         return cli.cmd_events(args)
 
 
@@ -119,6 +122,8 @@ def tick(state):
         store = event_store.Store(state / "events.sqlite")
         try:
             known = json.loads(store.meta_get("known_repo_ids") or "{}")
+            legacy = {row[0] for row in store.cx.execute(
+                "SELECT repo FROM reviews UNION SELECT repo FROM checkpoints")} - known.keys()
         finally:
             store.close()
         # Legacy review history is keyed by owner/name. Do not attach it to
@@ -126,7 +131,11 @@ def tick(state):
         by_id = {v: k for k, v in known.items()}
         for org in discovered:
             for r in org["repos"]:
-                if known.get(r["name"], r["id"]) != r["id"]:
+                if r["name"] in legacy:
+                    r["legacy"] = True
+                    r["hold"] = (f"Beta history has no repository ID. Verify GitHub ID {r['id']} "
+                                 "before linking this history with events adopt-history.")
+                elif known.get(r["name"], r["id"]) != r["id"]:
                     r["hold"] = "Name reused. Reconcile repository history before resuming."
                 elif by_id.get(r["id"], r["name"]) != r["name"]:
                     r["hold"] = "Renamed from " + by_id[r["id"]] + ". Reconcile history before resuming."
@@ -135,56 +144,69 @@ def tick(state):
         scope.write(state / "inventory.error", True)
         raise
     (state / "inventory.error").unlink(missing_ok=True)
-    cfg = oc.apply_to_event_config(pipeline.config_from_env())
-    groups = scope.groups(state)
-    current = {r["name"]: r for org in groups for r in org["repos"]
-               if r["enabled"] and r["name"] in cfg.repos}
-    revisions = {g["key"]: g["revision"] for g in groups}
+    with scope.locked(state):
+        cfg = oc.apply_to_event_config(pipeline.config_from_env())
+        groups = scope.groups(state)
+        current = {r["name"]: r for org in groups for r in org["repos"]
+                   if r["enabled"] and r["name"] in cfg.repos}
+        revisions = {g["key"]: g["revision"] for g in groups}
+        grants = {r["name"]: (g["key"], r["id"], r["since"])
+                  for g in groups for r in g["repos"] if r["enabled"]}
     # Never replace the last complete scan with a partial page set.
-    rows = [row for item in current.values() for row in pulls(state, item)]
+    rows = [dict(row, grant=grants[item["name"]])
+            for item in current.values() for row in pulls(state, item)]
     store = event_store.Store(state / "events.sqlite")
     try:
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        if not store.meta_get("enabled_at"):
-            store.meta_set("enabled_at", stamp)
-        active = {r: v["id"] for r, v in current.items()}
-        for row in rows:
-            # Never reset the retry limit or repeat paid work on upgrade.
-            # Reuse the beta key only if the full stored identity agrees.
-            legacy = f"poll-{row['repo'].replace('/', '-')}-{row['pr']}-{row['head'][:12]}"
-            prior = store.delivery_get(legacy)
-            row["delivery_id"] = (
-                legacy if prior and (prior["repo"], prior["pr"], prior["head_sha"])
-                == (row["repo"], row["pr"], row["head"])
-                else f"poll-{row['id']}-{row['pr']}-{row['head']}")
-            created = datetime.fromisoformat(row["created"].replace("Z", "+00:00")).timestamp()
-            cp = store.checkpoint_get(row["repo"], row["pr"])
-            if (created < current[row["repo"]]["since"]
-                    and not store.delivery_get(row["delivery_id"])
-                    and not cp):
-                cp = {
-                    "repo": row["repo"], "pr": row["pr"], "head_branch": row["branch"],
-                    "pr_created_at": row["created"], "status": "grandfathered",
-                    "baseline_head": row["head"], "last_reviewed_base": row["base"],
-                    "note": "Baseline recorded when monitoring started"}
-                store.checkpoint_upsert(cp)
-            if (cp and cp["status"] == "grandfathered"
-                    and cp["baseline_head"] == row["head"]):
-                row["excluded"] = True
-        store.meta_set("known_repo_ids", json.dumps({**known, **active}))
-        store.meta_set("pipeline", cfg.pipeline)
-        store.meta_set("repos", json.dumps(sorted(active)))
-        if comments.is_enabled() and comments.armed_at(store) is None:
-            comments.arm(store)
-        scope.write(state / "scan.json", {"at": stamp, "rows": rows, "revisions": revisions,
-                    "comments": comments.is_enabled(),
-                    "transport": os.getenv("CODATIEL_EVENTS_TRANSPORT", "fixture"),
-                    **scope.destination(state)})
+        with scope.locked(state):
+            if revisions != {g["key"]: g["revision"] for g in scope.groups(state)}:
+                return 0  # Never commit a baseline under a different consent epoch.
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if not store.meta_get("enabled_at"):
+                store.meta_set("enabled_at", stamp)
+            active = {r: v["id"] for r, v in current.items()}
+            for row in rows:
+                # Never reset the retry limit or repeat paid work on upgrade.
+                # Reuse the beta key only if the full stored identity agrees.
+                legacy = f"poll-{row['repo'].replace('/', '-')}-{row['pr']}-{row['head'][:12]}"
+                prior = store.delivery_get(legacy)
+                row["delivery_id"] = (
+                    legacy if prior and (prior["repo"], prior["pr"], prior["head_sha"])
+                    == (row["repo"], row["pr"], row["head"])
+                    else f"poll-{row['id']}-{row['pr']}-{row['head']}")
+                # A PR opened before consent may have received a push before
+                # our first scan. Only baseline an unchanged, non-draft PR.
+                updated = datetime.fromisoformat((row.get("updated") or row["created"]).replace("Z", "+00:00")).timestamp()
+                cp = store.checkpoint_get(row["repo"], row["pr"])
+                since = current[row["repo"]]["since"]
+                if since > 10**12:
+                    since //= 10**9
+                if (not row["draft"] and updated < since
+                        and not store.delivery_get(row["delivery_id"])
+                        and not cp):
+                    cp = {
+                        "repo": row["repo"], "pr": row["pr"], "head_branch": row["branch"],
+                        "pr_created_at": row["created"], "status": "grandfathered",
+                        "baseline_head": row["head"], "last_reviewed_base": row["base"],
+                        "note": "Baseline recorded when monitoring started"}
+                    store.checkpoint_upsert(cp)
+                if (cp and not row["draft"] and cp["status"] == "grandfathered"
+                        and cp["baseline_head"] == row["head"]):
+                    row["excluded"] = True
+            store.meta_set("known_repo_ids", json.dumps({**known, **active}))
+            store.meta_set("pipeline", cfg.pipeline)
+            store.meta_set("repos", json.dumps(sorted(active)))
+            if comments.is_enabled() and comments.armed_at(store) is None:
+                comments.arm(store)
+            scope.write(state / "scan.json", {"at": stamp, "rows": rows, "revisions": revisions,
+                        "comments": comments.is_enabled(),
+                        "transport": os.getenv("CODATIEL_EVENTS_TRANSPORT", "fixture"),
+                        **scope.destination(state)})
     finally:
         store.close()
     failed = 0
     for row in rows:
-        if row.get("excluded") or not scope.permits(state, row["repo"], "observe"):
+        if (row.get("excluded") or not scope.permits(state, row["repo"], "observe")
+                or scope.grant(state, row["repo"]) != row["grant"]):
             continue
         try:
             result = ingest(state, row)
@@ -210,6 +232,14 @@ def main():
     os.environ["CODATIEL_MANAGED"] = "1"
     with (state / "poll.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # The lifetime worker lock excludes another packaged poller.
+        cfg = pipeline.config_from_env()
+        cfg.stale_after_s = 0
+        store = event_store.Store(state / "events.sqlite")
+        try:
+            pipeline.recover(cfg=cfg, store=store)
+        finally:
+            store.close()
         while True:
             try:
                 count = tick(state)

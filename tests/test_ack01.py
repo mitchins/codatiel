@@ -79,7 +79,7 @@ class FakeGH:
             raise RuntimeError("gh api failed: boom")
         if path.endswith(f"/pulls/{PR}"):
             return {"head": {"sha": self.head},
-                    "base": {"sha": self.base},
+                    "base": {"sha": self.base, "repo": {"id": 1}},
                     "state": self.state, "merged": self.merged,
                     "draft": self.draft}
         if "comments" in path:
@@ -301,6 +301,9 @@ def _cfg_store(tmp_path, monkeypatch, root, cap="20.0"):
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     from tests.scope_helpers import grant
     grant(cfg.state_dir)
+    head = P._git(root, "rev-parse", "HEAD").stdout.strip()
+    base = P._git(root, "rev-parse", "HEAD^").stdout.strip()
+    monkeypatch.setattr(C, "real_gh", FakeGH(head=head, base=base))
     store = S.Store(cfg.state_dir / "events.sqlite")
     P.enable(cfg=cfg, store=store, discover=lambda r: ([], ""))
     return cfg, store
@@ -337,6 +340,7 @@ def test_pipeline_stale_requests_superseded_with_live(tmp_path,
                                                       monkeypatch, gitroot):
     root, a, b = gitroot
     cfg, store = _cfg_store(tmp_path, monkeypatch, root)
+    monkeypatch.setattr(C, "real_gh", FakeGH(head=a, base=a))
     monkeypatch.setattr(P, "get_live_head", lambda repo, pr: a)
     calls = []
     monkeypatch.setattr(P, "request_ack",

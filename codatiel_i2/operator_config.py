@@ -53,6 +53,7 @@ import json
 import math
 import os
 import re
+import secrets
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -360,6 +361,12 @@ def load(state_dir: Path | str,
     """
     path = operator_path(state_dir)
     if not path.exists():
+        # An absent file has no operator pause. The picker and first save
+        # must reflect the switches the running worker is actually using.
+        from codatiel_i2 import scope
+        if scope.managed(Path(state_dir)):
+            return OperatorSettings(present=False, pause_github_comments=False,
+                                    pause_publication=False), "absent"
         return OperatorSettings(present=False), "absent"
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
@@ -377,15 +384,32 @@ def load(state_dir: Path | str,
 
 
 def _atomic_write(path: Path, payload: bytes) -> None:
-    path = Path(path)
+    """Only replace named control files relative to a pinned state directory."""
+    names = (OPERATOR_FILENAME, "scope.json", "inventory.json", "scan.json",
+             "inventory.error", "poll.error", "poll.last")
+    name = next((n for n in names if n == path.name), None)
+    if not name or ".." in path.parts:
+        raise OperatorConfigError("Invalid control file")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(
-        f"{path.name}.tmp-{os.getpid()}-{time.time_ns()}")
-    with open(tmp, "wb") as fh:
-        fh.write(payload)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    tmp = ".pending-" + secrets.token_hex(16)
+    try:
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        os.close(directory)
 
 
 def _audit(state_dir: Path | str, entry: dict[str, Any]) -> None:
@@ -425,6 +449,14 @@ def audit_trail(state_dir: Path | str, limit: int = 50) -> list[dict]:
 def save(state_dir: Path | str, patch: dict[str, Any], *,
          actor: str = "dashboard",
          known_repos: list[str] | None = None) -> OperatorSettings:
+    from codatiel_i2 import scope
+    state = Path(state_dir)
+    state.mkdir(parents=True, exist_ok=True)
+    with scope.locked(state):
+        return _save(state, patch, actor=actor, known_repos=known_repos)
+
+
+def _save(state_dir, patch, *, actor, known_repos):
     """Validate, atomically persist, and audit-log a settings change.
 
     A submitted repository selection replaces the whole prior selection.
@@ -465,6 +497,9 @@ def save(state_dir: Path | str, patch: dict[str, Any], *,
             continue
         if base.get(key) != value:
             changes[key] = {"old": base.get(key), "new": value}
+    from codatiel_i2 import scope
+    if scope.managed(state_dir) and any(k in changes for k in ("notify_sender", "notify_to")):
+        scope.reconcile_email(state_dir, scope.destination(state_dir, parse(merged)))
     _atomic_write(operator_path(state_dir),
                   (json.dumps(merged, indent=2, sort_keys=True)
                    + "\n").encode("utf-8"))
@@ -611,24 +646,15 @@ def spend_on_day(store: Any, day: str) -> dict[str, Any]:
         # delivery arrived. Pre-finished_ts rows fall back to
         # received_ts.
         day_of = "date(COALESCE(finished_ts, received_ts), 'unixepoch')"
+        # Pending paid results have no reviews row until verification.
+        # Restoring one records the review on its original billing day.
         s = store.cx.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0), COUNT(*) FROM deliveries "
-            "WHERE (decision = 'skipped:stale_superseded' OR "
-            "(decision = 'skipped:replay' AND "
-            "json_extract(detail, '$.original_decision') = "
-            "'skipped:stale_superseded')) "
-            "AND cost_usd IS NOT NULL "
-            f"AND {day_of} = ?",
-            (day,)).fetchone()
-        su = store.cx.execute(
-            "SELECT COUNT(*) FROM deliveries "
-            "WHERE (decision = 'skipped:stale_superseded' OR "
-            "(decision = 'skipped:replay' AND "
-            "json_extract(detail, '$.original_decision') = "
-            "'skipped:stale_superseded')) "
-            "AND cost_usd IS NULL "
-            f"AND {day_of} = ?",
-            (day,)).fetchone()[0]
+            "SELECT COALESCE(SUM(cost_usd), 0), COUNT(*) - COUNT(cost_usd) FROM deliveries "
+            "WHERE (event_type='resume-semdup' OR "
+            "(CASE WHEN decision='skipped:replay' THEN json_extract(detail, '$.original_decision')"
+            " ELSE decision END) IN ('skipped:stale_superseded','skipped:verification_pending')) "
+            f"AND {day_of} = ?", (day,)).fetchone()
+        su = s[1]
     except Exception as exc:
         raise OperatorConfigError(
             f"daily spend query failed: {exc}") from exc
@@ -665,6 +691,9 @@ def ingest_gate(cfg: Any, store: Any, ev: dict[str, Any],
                 "reason": f"repo {repo!r} is not in the effective "
                           "operator allowlist; refusing (no inference, "
                           "no spend)"}
+    if (scope.managed(cfg.state_dir) and ev.get("pr_number") and ev.get("head_sha")
+            and store.pending_verification(repo, ev["pr_number"], ev["head_sha"])):
+        return None
     daily_cap = getattr(cfg, "daily_cap_usd", None)
     if daily_cap is not None:
         import datetime as _dt

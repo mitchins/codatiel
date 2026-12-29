@@ -1,0 +1,277 @@
+"""Offline control-plane acceptance checks run against the installed Docker wheel.
+
+Uses real Git, event ingest, SQLite, scope, CLI and SMTP receipt processing.
+GitHub and SMTP are simulated. One case exercises the SDK tool loop with
+scripted responses. Other cases inject review outcomes to test failure modes.
+This is not a qualification of any reviewer or provider.
+"""
+import copy
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from codatiel_i2 import cli, event_pipeline as pipeline, event_store, poller, watcher_store
+from codatiel_i2 import operator_config as oc, runtime_sdk as sdk, scope, service
+from codatiel_i2.github import comments
+
+REPO = "finch/mobile"
+INVENTORY = [{"key": "1:10", "name": "finch", "all_access": True,
+              "repos": [{"name": REPO, "id": 42, "private": True}]}]
+
+
+class PackagedWorker(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name)
+        root = self.state / "clones" / "finch__mobile"
+        root.mkdir(parents=True)
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+        git("init", "-q")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.com")
+        commits = []
+        for n in range(5):
+            (root / "app.py").write_text(f"revision = {n}\n")
+            git("add", "app.py")
+            git("commit", "-qm", f"Revision {n}")
+            commits.append(git("rev-parse", "HEAD"))
+        self.a, self.b, self.c, self.d, self.e = commits
+        self.pr = {"number": 7, "state": "open", "draft": False,
+                   "created_at": "2000-01-01T00:00:00Z", "updated_at": "2099-01-01T00:00:00Z",
+                   "head": {"sha": self.b, "ref": "topic"},
+                   "base": {"sha": self.a, "repo": {"id": 42}}}
+        self.live = self.pr
+        self.ranges = []
+        self.result = "complete"
+        self.after = lambda: None
+        self.install(patch.dict(os.environ, CODATIEL_MANAGED="1", CODATIEL_ENV="dev",
+            CODATIEL_DEV_STATE=str(self.state), CODATIEL_REPOSITORY_SOURCE="installation",
+            CODATIEL_DEV_REPO_PATHS=f"{REPO}={root}", CODATIEL_DEV_SEMDUP="0",
+            REVIEW_PIPELINE="terra_only", CODATIEL_EVENTS_TRANSPORT="smtp2go",
+            CODATIEL_DEV_TO="one@example.com,two@example.com", CODATIEL_DEV_SENDER="bot@example.com"))
+        self.install(patch.object(poller, "inventory", lambda: copy.deepcopy(INVENTORY)))
+        self.install(patch.object(poller, "api", lambda path: [self.pr] if "?" in path else self.pr))
+        self.install(patch.object(comments, "real_gh", lambda path: self.live))
+        self.install(patch.object(pipeline, "get_live_head", lambda *_: self.pr["head"]["sha"]))
+        self.install(patch.object(sys, "argv", ["poll", "--once"]))
+        self.original = pipeline.run_review_for_range
+        self.install(patch.object(pipeline, "run_review_for_range", self.review))
+        scope.update_inventory(self.state, INVENTORY)
+        self.select()
+        self.store = event_store.Store(self.state / "events.sqlite")
+        self.addCleanup(self.store.close)
+
+    def install(self, mock):
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def select(self, active=True, **channels):
+        group = scope.groups(self.state)[0]
+        scope.save(self.state, {"org": ["1:10"], "revision": [group["revision"]],
+            "mode": ["selected" if active else "none"], "selected": ["42"], **channels})
+
+    def review(self, **kw):
+        scope.require_inference()
+        self.ranges.append((kw["base"], kw["head"], kw["kind"]))
+        self.after()
+        return {"status": self.result, "cost_usd": 0.1, "run_dir": ""}
+
+    def tick(self):
+        # Close and reopen the worker's database, lock and recovery path each time.
+        self.assertEqual(poller.main(), 0)
+
+    def cp(self):
+        return self.store.checkpoint_get(REPO, 7)
+
+    def manual(self, head):
+        args = cli.build_parser().parse_args(["events", "review", "--repo", REPO,
+                                             "--pr", "7", "--head", head])
+        return cli.cmd_events(args)
+
+    def test_unreviewed_draft_inconclusive_and_next_push(self):
+        self.pr["draft"] = True
+        self.tick()
+        self.pr["head"]["sha"] = self.c
+        self.tick()
+        self.assertFalse(self.ranges)
+        self.pr["draft"] = False
+        self.tick()
+        self.result = "inconclusive"
+        self.pr["head"]["sha"] = self.d
+        self.tick()
+        self.tick()
+        self.assertEqual(self.cp()["last_reviewed_head"], self.c)
+        self.result = "complete"
+        self.pr["head"]["sha"] = self.e
+        self.tick()
+        self.assertEqual(self.ranges, [(self.a, self.c, "full"), (self.c, self.d, "incremental"),
+                                       (self.a, self.e, "full")])
+
+    def test_interrupted_range_is_not_an_anchor(self):
+        self.store.meta_set("known_repo_ids", json.dumps({REPO: 42}))
+        self.store.claim_for_review(REPO, 7, base=self.a, head=self.b)
+        self.pr["head"]["sha"] = self.c
+        self.pr["draft"] = True
+        self.tick()
+        self.assertFalse(self.ranges)
+        self.pr["draft"] = False
+        self.tick()
+        self.assertEqual(self.ranges, [(self.a, self.c, "full")])
+
+    def test_verify_after_restart_without_rebilling(self):
+        self.after = lambda: setattr(self, "live", None)
+        self.tick()
+        self.assertTrue(self.store.pending_verification(REPO, 7, self.b))
+        self.assertFalse(self.cp()["last_reviewed_head"])
+        oc.save(self.state, {"daily_budget_usd": 0.01})
+        self.live = self.pr
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.ranges), 1)
+        self.assertEqual(self.cp()["last_reviewed_head"], self.b)
+        self.assertFalse(self.store.pending_verification(REPO, 7, self.b))
+        self.assertEqual(self.store.spend_totals()["settled_usd"], 0.1)
+
+    def test_queued_target_survives_supersession_pause_and_restart(self):
+        def next_head():
+            self.pr["base"]["sha"], self.pr["head"]["sha"] = self.c, self.d
+            self.assertEqual(poller.ingest(self.state, {
+                "repo": REPO, "pr": 7, "base": self.c, "head": self.d, "id": 42,
+                "draft": False, "delivery_id": "poll-42-7-" + self.d,
+                "grant": scope.grant(self.state, REPO)})["decision"], "queued")
+            oc.save(self.state, {"pause_reviews": True})
+        self.after = next_head
+        self.tick()
+        self.tick()
+        self.assertEqual((self.cp()["queued_base"], self.cp()["queued_head"]), (self.c, self.d))
+        self.after = lambda: None
+        oc.save(self.state, {"pause_reviews": False})
+        self.tick()
+        self.tick()
+        self.assertEqual(self.ranges, [(self.a, self.b, "full"), (self.c, self.d, "full")])
+        self.assertEqual(self.cp()["last_reviewed_base"], self.c)
+        self.assertFalse(self.cp()["queued_head"])
+
+    def test_revocation_and_repository_replacement_in_file_managed_cli(self):
+        self.pr["draft"] = True
+        self.tick()
+        self.pr["draft"] = False
+        os.environ.pop("CODATIEL_MANAGED")
+        self.live = copy.deepcopy(self.pr)
+        self.live["base"]["repo"]["id"] = 999
+        self.assertEqual(self.manual(self.b)["status"], "failed")
+        self.assertFalse(self.ranges)
+        self.live = self.pr
+
+        def revoke():
+            self.select(False)
+            with self.assertRaises(PermissionError):
+                scope.require_inference()
+            self.select()
+            with self.assertRaises(PermissionError):
+                scope.require_inference()
+        self.after = revoke
+        self.manual(self.b)
+        self.assertEqual(len(self.ranges), 1)
+
+    def test_disabled_backlog_cannot_starve_selected_queue(self):
+        store = watcher_store.Store(self.state / "watch.sqlite")
+        self.addCleanup(store.close)
+        for repo in ("finch/disabled", REPO):
+            store.upsert_pair(repo, 7, self.a, self.b)
+        store.cx.execute("UPDATE pairs SET status='queued'")
+        self.assertEqual(store.queued_pairs(1, allowed_repos=set()), [])
+        self.assertEqual(store.queued_pairs(1, allowed_repos={REPO})[0]["repo"], REPO)
+
+    def test_scan_epoch_and_live_revision_change(self):
+        def toggle(path):
+            self.select(False)
+            self.select()
+            return [self.pr]
+        with patch.object(poller, "api", toggle):
+            self.assertEqual(poller.tick(self.state), 0)
+        self.assertFalse(self.cp())
+        changed = copy.deepcopy(self.pr)
+        changed["head"]["sha"] = self.c
+        with patch.object(poller, "api", lambda path: [self.pr] if "?" in path else changed):
+            self.tick()
+        self.assertFalse(self.ranges)
+
+    def test_verified_beta_history_import_is_separate_from_consent(self):
+        from codatiel_i2 import review_identity
+        self.select(False)
+        run = self.state / "runs" / "legacy"
+        run.mkdir(parents=True)
+        (run / "run.json").write_text(json.dumps({"run_id": "legacy", "repo": "/clones/finch__mobile",
+                                                   "base_sha": self.a, "head_sha": self.b}))
+        (run / "shadow_result.json").write_text(json.dumps({"status": "complete", "advisory": []}))
+        ident = review_identity.bind_run(run, repo_slug=REPO, pr_number=7, base_sha=self.a,
+                                         head_sha=self.b, run_id="legacy", binder="fixture")
+        record = {"identity": ident, "to": ["one@example.com"], "sender": "bot@example.com",
+                  "transport_receipt": {"parsed": True, "succeeded": 1, "failed": 0}}
+        (run / "delivery.json").write_text(json.dumps(record))
+        self.store.review_record(repo=REPO, pr=7, kind="full", base_sha=self.a, head_sha=self.b,
+                diff_sha="f"*40, files=1, pipeline="terra_only", status="complete", terra_findings=0,
+                luna_added=0, cost_usd=0.1, cost_unknown=False, run_dir=str(run))
+        self.tick()
+        self.assertTrue(scope.groups(self.state)[0]["repos"][0]["hold"])
+        def adopt(repo_id):
+            return cli.cmd_events(cli.build_parser().parse_args(
+                ["events", "adopt-history", "--repo", REPO, "--repo-id", str(repo_id)]))
+        self.assertEqual(adopt(43)["status"], "failed")
+        self.assertEqual(adopt(42)["receipts_imported"], 1)
+        self.tick()
+        self.assertFalse(scope.permits(self.state, REPO))
+        self.assertFalse(scope.permits(self.state, REPO, "findings"))
+        self.assertEqual(len(self.store.reviews_list()), 1)
+        self.assertFalse(self.ranges)
+
+    def test_scripted_sdk_tool_loop_and_partial_mail_across_runs(self):
+        self.select(email=["42"])
+        sent, runs = [], []
+
+        def factory(role):
+            return sdk.ScriptedModel([
+                sdk.scripted_tool_call(call_id="tool1", name="read_file",
+                    arguments={"path": "app.py", "revision": "head", "start_line": 1, "end_line": 0},
+                    response_id="r1"),
+                sdk.scripted_final(json.dumps({"status": "silence", "summary": "test", "findings": []}),
+                                   response_id="r2")]), "scripted:worker"
+
+        def run(**kw):
+            kw["model_factory"] = factory
+            result = self.original(**kw)
+            self.assertEqual(result["status"], "complete", result)
+            runs.append(Path(result["run_dir"]))
+            return result
+
+        def send(to, *_):
+            sent.extend(to)
+            return {"parsed": True, "succeeded": int(len(sent) != 2), "failed": int(len(sent) == 2)}
+        with patch.object(service, "_smtp2go_send", send), patch.object(
+                pipeline, "run_review_for_range", run):
+            self.tick()
+            self.assertEqual(sent, ["one@example.com", "two@example.com"])
+            self.assertEqual(self.manual(self.b)["status"], "complete")
+            self.assertNotEqual(runs[0], runs[1])
+            delivery = cli.build_parser().parse_args(["deliver-shadow", "--run-dir", str(runs[1]),
+                "--to", os.environ["CODATIEL_DEV_TO"], "--sender", os.environ["CODATIEL_DEV_SENDER"],
+                "--transport", "smtp2go"])
+            self.assertEqual(cli.cmd_deliver_shadow(delivery)["transport_receipt"]["succeeded"], 2)
+            self.assertEqual(sent, ["one@example.com", "two@example.com", "two@example.com"])
+            oc.save(self.state, {"notify_to": ["new@example.com"]})
+            oc.save(self.state, {"notify_to": ["one@example.com", "two@example.com"]})
+            self.assertEqual(cli.cmd_deliver_shadow(delivery)["status"], "failed")
+            self.assertEqual(len(sent), 3)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

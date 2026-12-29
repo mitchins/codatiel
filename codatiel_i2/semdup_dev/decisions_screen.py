@@ -156,6 +156,8 @@ def _post_decision(api_key: str, input_text: str,
                  "Authorization": "Bearer " + api_key})
     t0 = time.monotonic()
     try:
+        from codatiel_i2.scope import require_inference
+        require_inference()
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             body = json.load(resp)
         return {"ok": True, "body": body,

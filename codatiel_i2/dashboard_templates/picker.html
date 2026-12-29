@@ -1,4 +1,6 @@
 {% if saved %}<p role="status" class="ok">Permissions saved. Changes apply before the next review or delivery.</p>{% endif %}
+{% if not settings.get("available") and settings.get("note") %}<p role="alert" class="err">{{ settings.note }}</p>{% endif %}
+{% if scan.get("recipients") and not scan.get("email_granted") %}<p class="note">Email is configured but no repository has consent to send to this destination. Migrating from the beta requires a separate email opt-in.</p>{% endif %}
 {% if issue %}<p role="alert" class="err">{{ issue }}</p>{% endif %}
 {% if scan.get("paused") %}<p class="warn">Reviews are paused in <a href="/settings">Settings</a>.</p>{% endif %}
 {% if poll.state in ["error", "stale"] %}<p class="warn">Worker {{ poll.state }}. <a href="/overview">Check the last scan</a>.</p>{% endif %}
@@ -53,7 +55,7 @@
     {% endif %}
   {% else %}<p>No repositories available yet.</p>{% endfor %}
   </div>
-  <p class="note">Reviews send relevant code to OpenAI. Existing open PRs wait for new changes.
+  <p class="note">Reviews send relevant code to OpenAI. Unchanged PRs from before consent wait for a push. Drafts wait for readiness.
   {% if settings.get('available') %}Cumulative budget USD ${{ "%.2f"|format(settings.monthly_effective_usd) }}.
   {% if settings.per_pr_effective_usd %}Up to ${{ "%.2f"|format(settings.per_pr_effective_usd) }} per review.{% endif %}
   {% if settings.daily_effective_usd %}Daily limit ${{ "%.2f"|format(settings.daily_effective_usd) }}, resetting at midnight UTC.{% endif %}{% endif %}

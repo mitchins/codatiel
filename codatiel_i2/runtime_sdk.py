@@ -456,6 +456,8 @@ class UsageRecordingModel(_SDKModel):
                 raise BudgetCeilingExceeded(
                     f"next request estimated ${est_cost:.4f} exceeds "
                     f"remaining budget ${remaining:.4f}; refusing to send")
+        from codatiel_i2.scope import require_inference
+        require_inference()
         response = await self._model.get_response(*args, **kwargs)
         try:
             usage = getattr(response, "usage", None)
@@ -808,6 +810,8 @@ class HaikuModel(_SDKModel):
             kwargs["thinking"] = self._thinking
         kwargs["output_config"] = self._output_config
         try:
+            from codatiel_i2.scope import require_inference
+            require_inference()
             resp = await self._client.messages.create(**kwargs)
         except Exception as exc:
             # Narrow single fallback: only an explicit output_config rejection
@@ -815,6 +819,8 @@ class HaikuModel(_SDKModel):
             if "output_config" not in str(exc).lower():
                 raise
             kwargs.pop("output_config", None)
+            from codatiel_i2.scope import require_inference
+            require_inference()
             resp = await self._client.messages.create(**kwargs)
         # Preserve provider termination reason (end_turn, tool_use, max_tokens,
         # etc.) as local metadata. Do not infer max_tokens from usage.

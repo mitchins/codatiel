@@ -414,6 +414,8 @@ def _current_revision(cx, row):
     def last(sql, args=(repo, pr)):
         return next(iter(_rows(cx, sql, args)), {})
     cp = last("SELECT * FROM checkpoints WHERE repo=? AND pr=?")
+    attempt = last("SELECT kind, status, base_sha, head_sha FROM reviews WHERE repo=? AND pr=? "
+                   "ORDER BY finished_ts DESC, id DESC LIMIT 1")
     good = last("SELECT head_sha FROM reviews WHERE repo=? AND pr=? AND status='complete' "
                 "ORDER BY finished_ts DESC, id DESC LIMIT 1").get("head_sha")
     event = last("SELECT decision, detail, reason FROM deliveries WHERE repo=? AND pr=? AND head_sha=? "
@@ -423,12 +425,17 @@ def _current_revision(cx, row):
         decision = _original_decision(event)
     matched = cp.get("last_reviewed_head") == head and cp.get("last_reviewed_base") == row["base"]
     stale = bool(good and (good != head or not matched))
-    if cp.get("in_progress_head") == head:
+    if cp.get("status") == "in_progress" and cp.get("in_progress_head") == head:
         status, reason = "running", "Review in progress"
-    elif matched and cp.get("last_result") == "inconclusive":
+    elif cp.get("status") == "interrupted" and cp.get("in_progress_head") in (head, "", None):
+        status, reason = "failed", "Interrupted review. Check spend, then run events review for this head."
+    elif (attempt.get("head_sha") == head and attempt.get("status") == "inconclusive"
+          or matched and cp.get("last_result") == "inconclusive" and not attempt):
         status, reason = "inconclusive", "Review could not reach a conclusion"
     elif matched and good == head:
         status, reason = "reviewed", "Review complete"
+        if attempt.get("kind") == "incremental":
+            reason = f'Incremental review from {attempt["base_sha"][:12]} to {head[:12]}'
     elif row["draft"]:
         status, reason = "deferred", "Waiting for ready"
     elif ((cp.get("status") == "grandfathered" and cp.get("baseline_head") == head)
@@ -441,6 +448,8 @@ def _current_revision(cx, row):
                   else "Budget blocked this commit. Codatiel rechecks eligibility on each scan.")
     elif decision == "skipped:paused":
         status, reason = "deferred", "Reviews paused"
+    elif decision == "skipped:verification_pending":
+        status, reason = "deferred", "Paid review saved. Waiting to confirm the PR before delivery."
     elif decision == "skipped:unverified":
         status, reason = "deferred", "Could not confirm the commit. Rechecking on the next scan."
     elif decision == "skipped:stale_superseded":

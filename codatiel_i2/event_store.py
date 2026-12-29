@@ -36,6 +36,12 @@ _COMMIT = "COMMIT;"
 _ROLLBACK = "ROLLBACK;"
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS email_acceptances (
+    recipient_key TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    receipt TEXT,
+    PRIMARY KEY (recipient_key, item_key)
+);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -256,6 +262,11 @@ class Store:
             self.cx, "delivery_id=?", (delivery_id,),
             "delivery read failed")
 
+    def pending_verification(self, repo, pr, head):
+        return _delivery_select(
+            self.cx, "repo=? AND pr=? AND head_sha=? AND decision='skipped:verification_pending'"
+            " ORDER BY rowid DESC LIMIT 1", (repo, pr, head), "pending verification read failed")
+
     def delivery_get_completed(self, repo: str, pr: int,
                                head_sha: str) -> dict | None:
         """Latest completed delivery for (repo, PR, head), if any.
@@ -346,9 +357,10 @@ class Store:
                 self.cx.execute(
                     "UPDATE deliveries SET decision=?, reason=?, cost_usd=?,"
                     " finished_ts=?, detail=? "
-                    "WHERE delivery_id=? AND decision='in_progress'",
+                    "WHERE delivery_id=? AND (decision='in_progress' OR "
+                    "(decision='skipped:verification_pending' AND ?='completed'))",
                     (decision, reason, cost_usd, ts,
-                     json.dumps(merged, sort_keys=True), delivery_id))
+                     json.dumps(merged, sort_keys=True), delivery_id, decision))
             else:
                 self.cx.execute(
                     "UPDATE deliveries SET decision=?, reason=?, cost_usd=?,"
@@ -452,7 +464,7 @@ class Store:
                 " WHERE delivery_id=? AND COALESCE(cost_usd,0)=0 AND"
                 " (CASE WHEN decision='skipped:replay' THEN"
                 " json_extract(detail,'$.original_decision') ELSE decision END)"
-                " IN ('skipped:draft','skipped:paused','skipped:not-allowlisted','skipped:unverified')",
+                " IN ('skipped:draft','skipped:paused','skipped:not-allowlisted','skipped:unverified','queued')",
                 (ts, delivery_id))
             self.cx.execute(_COMMIT)
             if not updated.rowcount:
@@ -592,7 +604,8 @@ class Store:
             raise StoreError(f"checkpoint write failed: {exc}")
 
     def claim_for_review(self, repo: str, pr: int, *, base: str,
-                          head: str, now: float | None = None) -> str:
+                          head: str, now: float | None = None,
+                          target_base: str | None = None) -> str:
         """Atomic per-PR claim: 'claimed' | 'queued' | 'already'.
 
         - no in_progress row -> set in_progress (caller owns the review).
@@ -630,7 +643,7 @@ class Store:
                 self.cx.execute(
                     "UPDATE checkpoints SET queued_base=?, queued_head=?,"
                     " updated_ts=? WHERE repo=? AND pr=?",
-                    (base, head, ts, repo, pr))
+                    (target_base or base, head, ts, repo, pr))
                 self.cx.execute(_COMMIT)
                 return "queued"
             if status == "in_progress":
@@ -680,67 +693,37 @@ class Store:
         ts = time.time() if now is None else now
         try:
             self.cx.execute(_BEGIN)
-            if claim_base is not None or claim_head is not None or claim_run is not None:
+            where = " WHERE repo=? AND pr=?"
+            args = [repo, pr]
+            if any(v is not None for v in (claim_base, claim_head, claim_run)):
+                where += " AND status='in_progress' AND in_progress_base=? AND in_progress_head=?"
+                args.extend([claim_base or base, claim_head or head])
                 if claim_run is not None:
-                    changed = self.cx.execute(
-                        "UPDATE checkpoints SET status='reviewed',"
-                        " last_reviewed_base=?, last_reviewed_head=?,"
-                        " reviewed_diff_sha=?, reviewed_files=?,"
-                        " terra_findings=?, luna_added=?, last_cost_usd=?,"
-                        " cost_unknown=?, last_run_dir=?, last_result=?,"
-                        " in_progress_base='', in_progress_head='',"
-                        " in_progress_run='', updated_ts=? "
-                        "WHERE repo=? AND pr=? AND status='in_progress' "
-                        "AND in_progress_base=? AND in_progress_head=? "
-                        "AND in_progress_run=?",
-                        (base, head, diff_sha, files, terra_findings,
-                         luna_added, cost_usd, 1 if cost_unknown else 0,
-                         run_dir, result, ts, repo, pr,
-                         claim_base if claim_base is not None else base,
-                         claim_head if claim_head is not None else head,
-                         claim_run)
-                        ).rowcount
-                else:
-                    changed = self.cx.execute(
-                        "UPDATE checkpoints SET status='reviewed',"
-                        " last_reviewed_base=?, last_reviewed_head=?,"
-                        " reviewed_diff_sha=?, reviewed_files=?,"
-                        " terra_findings=?, luna_added=?, last_cost_usd=?,"
-                        " cost_unknown=?, last_run_dir=?, last_result=?,"
-                        " in_progress_base='', in_progress_head='',"
-                        " in_progress_run='', updated_ts=? "
-                        "WHERE repo=? AND pr=? AND status='in_progress' "
-                        "AND in_progress_base=? AND in_progress_head=?",
-                        (base, head, diff_sha, files, terra_findings,
-                         luna_added, cost_usd, 1 if cost_unknown else 0,
-                         run_dir, result, ts, repo, pr,
-                         claim_base if claim_base is not None else base,
-                         claim_head if claim_head is not None else head)
-                        ).rowcount
-                if not changed:
-                    self.cx.execute(_COMMIT)
-                    return {"queued": None, "sealed": False}
+                    where += " AND in_progress_run=?"
+                    args.append(claim_run)
+            if result == "inconclusive":
+                # The attempt belongs in history, never in the coverage cursor.
+                fields = "status='inconclusive',"
+                values = []
             else:
-                self.cx.execute(
-                    "UPDATE checkpoints SET status='reviewed',"
-                    " last_reviewed_base=?, last_reviewed_head=?,"
-                    " reviewed_diff_sha=?, reviewed_files=?,"
-                    " terra_findings=?, luna_added=?, last_cost_usd=?,"
-                    " cost_unknown=?, last_run_dir=?, last_result=?,"
-                    " in_progress_base='', in_progress_head='',"
-                    " in_progress_run='', updated_ts=? "
-                    "WHERE repo=? AND pr=?",
-                    (base, head, diff_sha, files, terra_findings,
-                     luna_added, cost_usd, 1 if cost_unknown else 0,
-                     run_dir, result, ts, repo, pr))
+                fields = ("status='reviewed', last_reviewed_base=?, last_reviewed_head=?,"
+                          " reviewed_diff_sha=?, reviewed_files=?, terra_findings=?, luna_added=?,")
+                values = [base, head, diff_sha, files, terra_findings, luna_added]
+            changed = self.cx.execute(
+                "UPDATE checkpoints SET " + fields +
+                " last_cost_usd=?, cost_unknown=?, last_run_dir=?, last_result=?,"
+                " in_progress_base='', in_progress_head='', in_progress_run='', updated_ts=?"
+                + where, (*values, cost_usd, int(cost_unknown), run_dir, result, ts, *args)
+            ).rowcount
+            if not changed:
+                self.cx.execute(_COMMIT)
+                return {"queued": None, "sealed": False}
             row = self.cx.execute(
                 "SELECT queued_base, queued_head FROM checkpoints"
                 " WHERE repo=? AND pr=?", (repo, pr)).fetchone()
             qb, qh = (row or ("", ""))
             if qh and qh != head:
-                self.cx.execute(
-                    "UPDATE checkpoints SET queued_base='', queued_head='',"
-                    " updated_ts=? WHERE repo=? AND pr=?", (ts, repo, pr))
+                # Keep the follow-up durable until its own seal or a verified stale drop.
                 self.cx.execute(_COMMIT)
                 return {"queued": (qb, qh), "sealed": True}
             if qh and qh == head:
@@ -772,7 +755,6 @@ class Store:
             self.cx.execute(_BEGIN)
             self.cx.execute(
                 "UPDATE checkpoints SET status='interrupted', note=?,"
-                " in_progress_base='', in_progress_head='',"
                 " in_progress_run='', updated_ts=? "
                 "WHERE repo=? AND pr=? AND status='in_progress'",
                 (note, time.time(), repo, pr))
@@ -820,7 +802,7 @@ class Store:
                 self.cx.execute(_COMMIT)
                 return False
             if prior_status in ("reviewed", "draft", "deferred",
-                                "grandfathered", "failed", "interrupted"):
+                                "grandfathered", "failed", "interrupted", "inconclusive"):
                 status = prior_status
             else:
                 status = ("reviewed" if row[1] else "deferred")

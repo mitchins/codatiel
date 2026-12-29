@@ -36,7 +36,7 @@ class FakeGH:
             return comment
         if path.endswith(f"/pulls/{PR}"):
             return {"head": {"sha": self.head},
-                    "base": {"sha": A40},
+                    "base": {"sha": A40, "repo": {"id": 1}},
                     "state": "open", "merged": False, "draft": False}
         if "files" in path:
             return [{"filename": "src/w.py"}]

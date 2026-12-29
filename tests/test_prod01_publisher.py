@@ -62,7 +62,7 @@ class FakeGH:
             raise RuntimeError("gh api failed: boom")
         if path.endswith(f"/pulls/{PR}"):
             return {"head": {"sha": self.head},
-                    "base": {"sha": self.base},
+                    "base": {"sha": self.base, "repo": {"id": 1}},
                     "state": self.state, "merged": self.merged,
                     "draft": False}
         if "files" in path:

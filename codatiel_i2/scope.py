@@ -12,6 +12,7 @@ import json
 import os
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from codatiel_i2 import operator_config as oc
@@ -65,12 +66,45 @@ def managed(state):
             or (state / "scope.json").exists())
 
 
-def destination(state):
-    settings, _ = oc.load(state)
+def configured_state():
+    state = oc.state_dir_from_env()
+    if state is None and os.getenv("CODATIEL_ENV") in ("dev", "test"):
+        state = Path(os.environ["CODATIEL_ENV"] + "_events_state")
+    if state is None and os.getenv("CODATIEL_MANAGED") == "1":
+        raise ValueError("Missing managed state directory")
+    return state if state and managed(state) else None
+
+
+def checked_run(state, path):
+    """Manual delivery may only use a verified run in this installation."""
+    root = state.resolve(strict=True)
+    run = Path(path).resolve(strict=True)
+    if run == root or not run.is_relative_to(root) or not run.is_dir():
+        raise ValueError("Run directory must belong to this installation")
+    if any(p.is_symlink() for p in run.iterdir()):
+        raise ValueError("Refusing a linked run artifact")
+    return run
+
+
+def destination(state, settings=None):
+    if settings is None:
+        settings, _ = oc.load(state)
     prefix = "CODATIEL_" + os.getenv("CODATIEL_ENV", "dev").upper() + "_"
     to = settings.notify_to or [a.strip() for a in os.getenv(prefix + "TO", "").split(",") if a.strip()]
     sender = settings.notify_sender or os.getenv(prefix + "SENDER", "")
-    return {"recipients": sorted(set(to)), "sender": sender}
+    return {"recipients": sorted(set(to)), "sender": sender.strip()}
+
+
+def reconcile_email(state, target):
+    """Called under the scope lock. Changing back must not resurrect grants."""
+    rules = policies(state)
+    changed = False
+    for rule in rules.values():
+        if rule["email"] and rule["destination"] != revision(target):
+            rule["email"] = []
+            changed = True
+    if changed:
+        write(state / "scope.json", rules)
 
 
 def groups(state, *, target=None):
@@ -102,6 +136,7 @@ def groups(state, *, target=None):
 
 def update_inventory(state, inventory):
     with locked(state):
+        reconcile_email(state, destination(state))
         rules = policies(state)
         # A repository leaving the installation loses its outbound grants.
         # A transfer cannot move consent to a new owner or a replacement ID.
@@ -144,7 +179,8 @@ def save(state, form):
 
         selected = checked("selected") if mode == "selected" else set()
         active = ids if mode == "all" else selected
-        now = int(time.time())
+        # Retain nanoseconds for disable/re-enable within one poll or second.
+        now = time.time_ns()
         since = {str(r["id"]): r["since"] if r["enabled"] else now
                  for r in org["repos"] if r["id"] in active}
         rules = policies(state)
@@ -172,8 +208,21 @@ def inventory_names(state):
 
 
 def matches_repo(state, repo, repo_id):
-    return any(r["name"] == repo and r["id"] == repo_id and r["enabled"]
+    return type(repo_id) is int and any(r["name"] == repo and r["id"] == repo_id and r["enabled"]
                for group in groups(state) for r in group["repos"])
+
+
+def grant(state, repo):
+    """Installation, immutable repository ID and continuous consent interval."""
+    matches = [(g["key"], r["id"], r["since"]) for g in groups(state)
+               for r in g["repos"] if r["enabled"] and r["name"] == repo]
+    return matches[0] if len(matches) == 1 else None
+
+
+def publication_paused(settings):
+    if settings.pause_publication is not None:
+        return settings.pause_publication
+    return settings.present and settings.pause_github_comments
 
 
 def permits(state, repo, channel="review", *, recipients=None, sender=None):
@@ -183,7 +232,7 @@ def permits(state, repo, channel="review", *, recipients=None, sender=None):
         if channel in ("review", "observe"):
             if channel == "review" and settings.pause_reviews:
                 return False
-        elif settings.pause_publication or channel not in CHANNELS:
+        elif publication_paused(settings) or channel not in CHANNELS:
             return False
         elif channel == "email":
             if (not oc.email_sending_allowed(settings)
@@ -212,7 +261,45 @@ def publication_allowed(store, repo, channel, *, live=None):
     path = getattr(store, "path", None)
     if path is None:
         return False
-    if live is not None and os.getenv("CODATIEL_MANAGED") == "1":
+    if live is not None and managed(Path(path).parent):
         if not matches_repo(Path(path).parent, repo, live.get("repo_id")):
             return False
     return permits(Path(path).parent, repo, channel)
+
+
+def live_pr(state, repo, pr, head, *, base=None):
+    """Positive live identity check shared by automatic and manual entry points."""
+    from codatiel_i2.github import comments
+    try:
+        live = comments.get_pr_live(repo, pr)
+        if (matches_repo(state, repo, live.get("repo_id")) and live.get("state") == "open"
+                and not live.get("merged") and live.get("draft") is False
+                and live.get("head_sha") and (head is None or live["head_sha"] == head) and live.get("base_sha")
+                and (not base or live["base_sha"] == base)):
+            return live
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+        pass
+    return None
+
+
+_inference = ContextVar("codatiel_inference", default=None)
+
+
+@contextmanager
+def inference(state, repo, expected):
+    """Apply the same live consent to all provider calls inside a paid stage."""
+    token = _inference.set((state, repo, expected) if managed(state) else None)
+    try:
+        yield
+    finally:
+        _inference.reset(token)
+
+
+def require_inference():
+    task = _inference.get()
+    if task is None and configured_state():
+        raise PermissionError("Managed inference requires a verified event")
+    if task:
+        state, repo, expected = task
+        if not expected or not permits(state, repo) or grant(state, repo) != expected:
+            raise PermissionError("Review consent changed. No further inference allowed.")

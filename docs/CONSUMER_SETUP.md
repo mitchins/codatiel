@@ -53,11 +53,19 @@ Use the inline preview to check the effect before saving. A changed inventory
 or destination invalidates a stale form. Reload and check it again.
 
 The worker scans approximately every five minutes after the previous cycle
-finishes. On first enrolment an existing PR gets a baseline and waits for a
-push. A PR opened after consent is eligible on the first scan. Existing
-review history and prior retry decisions survive deselection. Revocation stops
-new work and later outbound attempts. Work already submitted to a provider
-can still incur cost. A message already in transit cannot be recalled.
+finishes. The worker records an unreviewed baseline only for an existing,
+non-draft PR last updated before consent. GitHub can update this timestamp
+for metadata changes as well as pushes. If a PR changed before the first
+scan, the worker errs on the side of reviewing the full current PR.
+Drafts wait for readiness. The first review after a baseline, interruption
+on a previous head, inconclusive result or missing anchor covers the
+full current PR. An incremental review displays its actual commit range.
+
+Review history and retry decisions survive deselection. Revocation stops
+new provider calls and outbound attempts. Work already submitted to a
+provider can still incur cost. A message in transit cannot be recalled.
+**Pause all publishing** stops GitHub and email. **Pause GitHub comments**
+affects only GitHub when the separate global switch has been saved.
 
 To enable publishing, first enable the required worker channels in
 `docker/.env`, run `docker compose up -d` from the docker directory and
@@ -81,6 +89,11 @@ review. Compare the current and last completed commit links. A change to the
 target branch alone leaves the old review stale until another PR commit or
 manual review. An inconclusive result stays labelled inconclusive.
 
+Compose allocates the project ceiling between DEV and TEST. By default,
+this standalone worker sets aside zero for TEST. If you share a project
+with a TEST worker, set its actual allocation in `CODATIEL_TEST_SPEND_CAP_USD`.
+The sum must fit within `CODATIEL_PROJECT_SPEND_CAP_USD`.
+
 Daily limits reset at 00:00 UTC. The cumulative limit persists. The worker
 rechecks open, ready, selected commits as budget becomes available. Waiting
 with a closed budget does not use up retry attempts. After five unsuccessful
@@ -96,9 +109,17 @@ docker compose run --rm --no-deps worker events review --repo owner/repo --pr 12
 docker compose start worker
 ```
 
+A lost connection after a paid review leaves a saved result awaiting
+verification. The next scan can finish the same revision without another
+model call. A changed base, repository or consent invalidates the pending
+result. A crash without a saved result requires checking spend before
+an explicit retry of the interrupted head.
+
 For uncertain delivery, inspect the provider receipts first. Do not repeat
 a paid review to send a digest. The worker records acceptances by recipient
-so repeating the same delivery can skip confirmed recipients. No local
+in the event database. Retrying from a different run directory for the
+same commit skips confirmed recipients. An uncertain transport outcome
+holds that delivery for reconciliation, even across restarts. No local
 receipt can prove what happened during a crash between a remote acceptance
 and the local write.
 
@@ -113,5 +134,22 @@ and its run directories first. Preserve any absolute run paths. The worker
 recognises the previous polling delivery ID only for the same repository, PR
 and full head. History is keyed by repository name. A detected rename or
 name reuse puts that repository on hold pending reconciliation. Preserve
-the old ledger and run history. Do not delete individual rows to force a
+the old ledger and run history.
+
+If the picker reports beta history without a repository ID, verify the
+numeric ID shown against GitHub and your historical records. Check for
+transfers, renames and reused names. Leave uncertain records on hold.
+For each verified match, stop the new worker and link the copied history.
+
+```sh
+docker compose stop worker
+docker compose run --rm --no-deps worker events adopt-history --repo owner/repo --repo-id 123456
+docker compose start worker
+```
+
+This links the repository and imports proven recipient acceptances from
+bound runs. Check the command's unverified count. Missing, unbound and
+ambiguous receipts require manual reconciliation. Linking grants no new
+publishing permissions. Check the picker after the next inventory scan.
+Do not delete individual rows to force a
 retry. There is no automatic watcher conversion or rename migration.

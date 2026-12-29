@@ -266,6 +266,9 @@ def test_mail_preview_and_partial_retry(state, monkeypatch):
     def counts():
         return data._email_outcomes(state, [{"run_dir": str(run)}])["by_outcome"]
 
+    monkeypatch.setattr(poller.comments, "real_gh", lambda path: {
+        "base": {"repo": {"id": 1}, "sha": "a"*40}, "head": {"sha": "b"*40},
+        "state": "open", "draft": False})
     monkeypatch.setattr(service, "_smtp2go_send", send)
     assert attempt("fixture")["preview"] and not sent
     assert counts()["preview"] == 1 and not (run / "delivery.json").exists()
@@ -415,6 +418,7 @@ def test_pause_resume_retry_and_revocation_during_review(state, monkeypatch):
     monkeypatch.setattr(poller, "inventory", inventory)
     new = pr(7, "2099-01-01T00:00:00Z")
     monkeypatch.setattr(poller, "api", lambda path: [new] if "?" in path else new)
+    monkeypatch.setattr(poller.comments, "real_gh", lambda path: new)
     monkeypatch.setattr(event_pipeline, "get_live_head", lambda *args: new["head"]["sha"])
     monkeypatch.setattr(event_pipeline, "resolve_access", lambda cfg, repo: (
         SimpleNamespace(path=state, compare=lambda *a, **kw: (
