@@ -115,6 +115,40 @@ class PackagedWorker(unittest.TestCase):
         self.assertEqual(self.ranges, [(self.a, self.c, "full"), (self.c, self.d, "incremental"),
                                        (self.a, self.e, "full")])
 
+    def test_inconclusive_first_review_then_new_draft(self):
+        self.result = "inconclusive"
+        self.tick()
+        self.pr["head"]["sha"] = self.c
+        self.pr["draft"] = True
+        self.tick()
+        self.tick()
+        self.pr["draft"] = False
+        self.result = "complete"
+        self.tick()
+        self.assertEqual(self.ranges, [(self.a, self.b, "full"), (self.a, self.c, "full")])
+
+    def test_base_only_change_keeps_paid_range_without_sending(self):
+        self.after = lambda: self.pr["base"].update(sha=self.c)
+        self.select(email=["42"])
+        with patch.object(pipeline, "_notify", side_effect=AssertionError("stale delivery")):
+            self.tick()
+            self.tick()
+        self.assertEqual(self.cp()["last_reviewed_base"], self.a)
+        self.assertEqual(self.ranges, [(self.a, self.b, "full")])
+        from codatiel_i2 import dashboard_data
+        self.assertEqual(dashboard_data.collect_overview(self.state)["current"][0]["status"], "stale")
+
+    def test_pause_allows_started_review_to_finish_but_blocks_next_claim(self):
+        def pause():
+            oc.save(self.state, {"pause_reviews": True})
+            scope.require_inference()
+        self.after = pause
+        self.tick()
+        self.pr["head"]["sha"] = self.c
+        self.tick()
+        self.assertEqual(self.ranges, [(self.a, self.b, "full")])
+        self.assertEqual(self.cp()["last_reviewed_head"], self.b)
+
     def test_interrupted_range_is_not_an_anchor(self):
         self.store.meta_set("known_repo_ids", json.dumps({REPO: 42}))
         self.store.claim_for_review(REPO, 7, base=self.a, head=self.b)
@@ -139,6 +173,19 @@ class PackagedWorker(unittest.TestCase):
         self.assertEqual(self.cp()["last_reviewed_head"], self.b)
         self.assertFalse(self.store.pending_verification(REPO, 7, self.b))
         self.assertEqual(self.store.spend_totals()["settled_usd"], 0.1)
+
+    def test_manual_verification_recovery_never_publishes(self):
+        self.select(email=["42"])
+        self.pr["draft"] = True
+        self.tick()
+        self.pr["draft"] = False
+        self.after = lambda: setattr(self, "live", None)
+        self.assertEqual(self.manual(self.b)["decision"], "skipped:verification_pending")
+        self.live = self.pr
+        with patch.object(pipeline, "_notify", side_effect=AssertionError("manual delivery")):
+            self.tick()
+        self.assertEqual(len(self.ranges), 1)
+        self.assertEqual(self.cp()["last_reviewed_head"], self.b)
 
     def test_queued_target_survives_supersession_pause_and_restart(self):
         def next_head():
@@ -233,6 +280,71 @@ class PackagedWorker(unittest.TestCase):
         self.assertFalse(scope.permits(self.state, REPO, "findings"))
         self.assertEqual(len(self.store.reviews_list()), 1)
         self.assertFalse(self.ranges)
+
+    def test_missing_key_retries_but_ambiguous_recipient_is_held(self):
+        from codatiel_i2 import review_identity
+        self.select(email=["42"])
+        run = self.state / "example"
+        run.mkdir()
+        (run / "run.json").write_text(json.dumps({"run_id": "fixture", "repo": "/clones/finch__mobile",
+                                                   "base_sha": self.a, "head_sha": self.b}))
+        (run / "shadow_result.json").write_text(json.dumps({"status": "complete", "advisory": []}))
+        review_identity.bind_run(run, repo_slug=REPO, pr_number=7, base_sha=self.a,
+                                 head_sha=self.b, run_id="fixture", binder="fixture")
+        args = cli.build_parser().parse_args(["deliver-shadow", "--run-dir", str(run),
+            "--to", os.environ["CODATIEL_DEV_TO"], "--sender", os.environ["CODATIEL_DEV_SENDER"],
+            "--transport", "smtp2go"])
+        os.environ.pop("SMTP2GO_API_KEY", None)
+        self.assertEqual(cli.cmd_deliver_shadow(args)["transport_receipt"]["failed"], 2)
+        self.assertEqual(self.store.cx.execute("SELECT COUNT(*) FROM email_acceptances").fetchone()[0], 0)
+        outcomes = [TimeoutError(), {"parsed": True, "failed": 0, "succeeded": 1}]
+        with patch.object(service, "_smtp2go_send", side_effect=outcomes) as smtp:
+            for _ in range(2):
+                self.assertEqual(cli.cmd_deliver_shadow(args)["transport_receipt"]["succeeded"], 1)
+            self.assertEqual(smtp.call_count, 2)
+
+    def test_revocation_blocks_second_sdk_request_and_publication(self):
+        self.select(email=["42"], findings=["42"], status=["42"])
+        revoke = lambda: self.select(False)
+
+        class RevokingModel(sdk.ScriptedModel):
+            async def get_response(self, *args, **kwargs):
+                response = await super().get_response(*args, **kwargs)
+                revoke()
+                return response
+
+        model = RevokingModel([
+            sdk.scripted_tool_call(call_id="t", name="read_file",
+                arguments={"path": "app.py", "revision": "head", "start_line": 1, "end_line": 0},
+                response_id="r1"),
+            sdk.scripted_final(json.dumps({"status": "silence", "summary": "test", "findings": []}),
+                               response_id="r2")])
+
+        def run(**kw):
+            kw["model_factory"] = lambda role: (model, "scripted:revoke")
+            return self.original(**kw)
+
+        with patch.object(pipeline, "run_review_for_range", run), patch.object(
+                service, "_smtp2go_send") as smtp, patch.object(comments, "gh_post_comment") as post:
+            poller.main()
+            self.assertEqual(model.calls, 1)
+            self.assertFalse(self.cp()["last_reviewed_head"])
+            smtp.assert_not_called()
+            post.assert_not_called()
+
+    def test_file_managed_publication_and_paths_fail_closed(self):
+        self.select(status=["42"], findings=["42"])
+        os.environ.pop("CODATIEL_MANAGED")
+        for channel in ("status", "findings"):
+            self.assertTrue(scope.publication_allowed(self.store, REPO, channel, live={"repo_id": 42}))
+            for wrong in (None, 0, 43, "42"):
+                self.assertFalse(scope.publication_allowed(self.store, REPO, channel, live={"repo_id": wrong}))
+        with self.assertRaises(oc.OperatorConfigError):
+            oc._atomic_write(self.state / "unrelated", b"x")
+        with self.assertRaises(oc.OperatorConfigError):
+            oc._atomic_write(self.state / ".." / "scope.json", b"x")
+        with self.assertRaises(ValueError):
+            scope.checked_run(self.state, self.state.parent)
 
     def test_scripted_sdk_tool_loop_and_partial_mail_across_runs(self):
         self.select(email=["42"])

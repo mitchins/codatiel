@@ -31,7 +31,8 @@ def _claim(cx, recipient, keys):
         prior = dict(cx.execute("SELECT item_key, receipt FROM email_acceptances "
                                 "WHERE recipient_key=?", (recipient,)))
         if any(key in prior and prior[key] is None for key in keys):
-            raise ValueError("Email acceptance unknown. Reconcile with SMTP2GO before retrying.")
+            cx.rollback()
+            return None, prior
         fresh = [key for key in keys if key not in prior]
         cx.executemany("INSERT INTO email_acceptances(recipient_key,item_key) VALUES (?,?)",
                        [(recipient, key) for key in fresh])
@@ -119,11 +120,23 @@ def adopt_history(store, repo, repo_id):
                 "note": "History linked. Restart the worker and check repository permissions."}
 
 
+def _submit(send, address, subject, text, html):
+    from codatiel_i2.delivery.smtp2go import NotSubmitted
+    try:
+        return send([address], subject, text, html)
+    except NotSubmitted as exc:
+        return {"parsed": True, "succeeded": 0, "failed": 1, "error": str(exc)}
+    except (OSError, RuntimeError, ValueError):
+        # A timeout after acceptance is possible. Do not release this
+        # recipient's hold, but still attempt the other addresses.
+        return {"parsed": False, "error": "Unknown SMTP2GO outcome. Check the provider receipt."}
+
+
 def deliver(state, run, ident, record, send, accepted, context, model, existing):
     recipients, sender = record["to"], record["sender"]
     prior = _legacy_proofs(existing, record, accepted)
     if not state:
-        return [prior[a] if a in prior else send([a], record["subject"], record["body"],
+        return [prior[a] if a in prior else _submit(send, a, record["subject"], record["body"],
                                                  record["html_body"]) for a in recipients]
     repo, pr = ident["repo_slug"], ident["pr_number"]
     expected = scope.grant(state, repo)
@@ -139,6 +152,9 @@ def deliver(state, run, ident, record, send, accepted, context, model, existing)
                 raise ValueError("Cannot verify current PR or email consent")
             recipient = scope.revision([expected[1], pr, sender, address])
             fresh, seen = _claim(store.cx, recipient, keys)
+            if fresh is None:
+                receipts.append({"parsed": False, "error": "Email acceptance unknown. Reconcile with SMTP2GO."})
+                continue
             if not fresh:
                 proof = json.loads(seen[keys[0]])
                 receipts.append({**proof, "previously_accepted": True})
@@ -156,7 +172,7 @@ def deliver(state, run, ident, record, send, accepted, context, model, existing)
                     _finish(store.cx, recipient, fresh,
                             {"parsed": True, "failed": 1, "succeeded": 0}, accepted)
                     raise ValueError("Email permission changed")
-                proof = send([address], record["subject"], text, html)
+                proof = _submit(send, address, record["subject"], text, html)
             _finish(store.cx, recipient, fresh, proof, accepted)
             receipts.append(proof)
     finally:

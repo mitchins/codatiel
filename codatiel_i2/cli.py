@@ -1052,6 +1052,13 @@ def cmd_deliver_shadow(args) -> dict:
                 "error": f"unknown transport {args.transport!r}: "
                          "smtp2go|fixture"}
     try:
+        if args.transport == "smtp2go":
+            import os
+            if not scope.configured_state():
+                raise ValueError("A managed state directory and email grant are required to send")
+            if not os.getenv("GH_TOKEN") and os.getenv("GITHUB_APP_ID"):
+                from codatiel_i2.github.app_auth import AppAuth
+                os.environ["GH_TOKEN"] = AppAuth.from_env().token()
         return service_mod.deliver_shadow(
             args.run_dir, to=to, sender=sender, transport=transport,
             context=(args.context.strip() or None)
@@ -1255,7 +1262,7 @@ def cmd_events(args) -> dict:
                     pending = store.pending_verification(repo, number, head)
                     if pending:
                         ev = {"delivery_id": pending["delivery_id"], "repo": repo,
-                              "event": "pull_request", "pr_number": number, "head_sha": head,
+                              "event": "pull_request", "pr_number": number, "head_sha": head, "_manual": True,
                               "base_sha": target_base, "draft": False, "closed": False}
                         row = _pm.process_event(cfg=cfg, store=store, ev=ev)
                         return {"status": "completed" if row["decision"] == "completed" else "skipped", **row}
@@ -1373,8 +1380,7 @@ def cmd_events(args) -> dict:
                 # inference. Spend is real and stays settled; a stale
                 # run records evidence but never seals, publishes, or
                 # overwrites the checkpoint.
-                _live_after = ((scope.live_pr(cfg.state_dir, repo, number, head,
-                                              base=target_base) or {}).get("head_sha", "")
+                _live_after = ((scope.live_pr(cfg.state_dir, repo, number, None) or {}).get("head_sha", "")
                                if target_base else (_pm.get_live_head(repo, number) or "").strip())
                 _head_norm = (head or "").strip()
                 _live_ok = (_live_after.lower() == _head_norm.lower()

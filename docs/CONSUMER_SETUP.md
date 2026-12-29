@@ -64,6 +64,8 @@ full current PR. An incremental review displays its actual commit range.
 Review history and retry decisions survive deselection. Revocation stops
 new provider calls and outbound attempts. Work already submitted to a
 provider can still incur cost. A message in transit cannot be recalled.
+**Pause new reviews** prevents new claims. Active reviews may finish.
+Deselect a repository to stop further requests for it during an active review.
 **Pause all publishing** stops GitHub and email. **Pause GitHub comments**
 affects only GitHub when the separate global switch has been saved.
 
@@ -111,8 +113,9 @@ docker compose start worker
 
 A lost connection after a paid review leaves a saved result awaiting
 verification. The next scan can finish the same revision without another
-model call. A changed base, repository or consent invalidates the pending
-result. A crash without a saved result requires checking spend before
+model call. A changed base leaves the original range in history as
+stale and suppresses publication. A changed repository or consent
+invalidates the pending result. A crash without a saved result requires checking spend before
 an explicit retry of the interrupted head.
 
 For uncertain delivery, inspect the provider receipts first. Do not repeat

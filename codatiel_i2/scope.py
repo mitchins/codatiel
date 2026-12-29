@@ -301,5 +301,7 @@ def require_inference():
         raise PermissionError("Managed inference requires a verified event")
     if task:
         state, repo, expected = task
-        if not expected or not permits(state, repo) or grant(state, repo) != expected:
+        # A queue pause stops new claims. Revoking the repository stops
+        # further provider calls even within already-started work.
+        if not expected or not permits(state, repo, "observe") or grant(state, repo) != expected:
             raise PermissionError("Review consent changed. No further inference allowed.")

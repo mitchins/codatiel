@@ -905,7 +905,7 @@ def _is_readiness_rerun(ev: dict, store: store_mod.Store,
         cp = store.checkpoint_get(ev["repo"], int(ev["pr_number"]))
     except Exception:
         return False
-    return bool(cp and (cp.get("status") == "draft" or
+    return bool(cp and (cp.get("status") in ("draft", "inconclusive", "failed", "deferred") or
                         (cp.get("status") == "interrupted" and cp.get("in_progress_head") != ev.get("head_sha")) or
                         (cp.get("status") == "grandfathered" and cp.get("baseline_head") != ev.get("head_sha")) or
                         (cp.get("last_reviewed_head") and
@@ -1530,9 +1530,12 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
         and cp_now.get("in_progress_head") == to_sha
         and cp_now.get("in_progress_base") == _claimed_auto_base
         and (cp_now.get("in_progress_run") or "") == _claimed_auto_run)
-    live_after = ((scope.live_pr(cfg.state_dir, ev["repo"], pr, None,
-                                 base=ev.get("base_sha")) or {}).get("head_sha")
-                  if managed else get_live_head(ev["repo"], pr))
+    verified = scope.live_pr(cfg.state_dir, ev["repo"], pr, None) if managed else None
+    live_after = (verified or {}).get("head_sha") if managed else get_live_head(ev["repo"], pr)
+    if verified and verified["base_sha"] != ev.get("base_sha"):
+        # Retargeting changes the comparison, not the work already done.
+        # Preserve the pinned range as stale history, never deliver it as current.
+        ev = dict(ev, _history_only=True)
     stale_unresolved = not live_after and (bool(_stale_observed) or managed)
     if not owned or stale_unresolved or (live_after is not None and live_after != to_sha):
         # PROD-02: the head went stale while inference ran (or another
@@ -1618,21 +1621,26 @@ def _restore_verified(cfg, store, ev, prior, expected, model_factory, transport,
     cp = store.checkpoint_get(repo, pr) or {}
     if not scope.live_pr(cfg.state_dir, repo, pr, head, base=ev.get("base_sha")):
         return prior
-    if (tuple(pending["grant"]) != expected or ev.get("base_sha") != pending["target"]
+    if (tuple(pending["grant"]) != expected
             or (cp.get("last_reviewed_head") or "") != pending["anchor"]):
         store.cx.execute("UPDATE deliveries SET decision='skipped:stale_superseded', "
                          "reason='Consent or review range changed. Explicit review required.' "
                          "WHERE delivery_id=? AND decision='skipped:verification_pending'",
                          (prior["delivery_id"],))
         return store.delivery_get(prior["delivery_id"])
-    if cp.get("status") in ("interrupted", "in_progress") or not _head_unreviewed(store, ev, head):
+    manual = prior["event_type"] == "explicit_review"
+    if (cp.get("status") == "in_progress"
+            or (not manual and (cp.get("status") == "interrupted"
+                                or not _head_unreviewed(store, ev, head)))):
         return prior
     access, _ = resolve_access(cfg, repo)
     if access is None or store.claim_for_review(repo, pr, base=pending["base"], head=head,
                                                 target_base=pending["target"], now=now) != "claimed":
         return prior
     token = store.checkpoint_get(repo, pr)["in_progress_run"]
-    ev = dict(ev, delivery_id=prior["delivery_id"], _paid_at=pending["paid_at"])
+    ev = dict(ev, delivery_id=prior["delivery_id"], _paid_at=pending["paid_at"],
+              _history_only=manual or ev.get("_manual") or pending["target"] != ev.get("base_sha"),
+              base_sha=pending["target"])
     return _seal_verified(cfg, store, ev, pr, pending["base"], head, pending["kind"],
                           pending["info"], pending["result"], token, access, model_factory,
                           transport, now, ack_gh)
@@ -1661,6 +1669,13 @@ def _seal_verified(cfg, store, ev, pr, from_sha, to_sha, kind, info, result, tok
         terra_findings=int(result.get("terra_findings") or 0),
         luna_added=int(result.get("added") or 0), cost_usd=cost,
         cost_unknown=unknown, run_dir=result.get("run_dir") or "", now=ev.get("_paid_at"))
+    if ev.get("_history_only") or (ev.get("_grant") and scope.grant(cfg.state_dir, ev["repo"]) != ev["_grant"]):
+        detail = _provenance_detail(repo=ev["repo"], pr=pr, base=from_sha, head=to_sha,
+                                    result=result, kind=kind, info=info, superseded=False)
+        store.delivery_update_decision(ev["delivery_id"], "completed",
+            "Saved the verified review range to history without publishing", cost,
+            now=now, detail={**detail, "history_only": True})
+        return store.delivery_get(ev["delivery_id"])
     # COST-01B 1.1: per-finding delivery deduplication (separate channels)
     run_dir = result.get("run_dir") or ""
     # Load original published list for filtering
@@ -2087,7 +2102,7 @@ def _reconcile_ack_on_replay(store: store_mod.Store, ev: dict,
     """
     try:
         decision, reason, detail = _original_outcome(prior)
-        if decision not in ACK_DECISION_STATE:
+        if detail.get("history_only") or decision not in ACK_DECISION_STATE:
             return
         _ack_for_terminal(store, ev, decision, reason, detail,
                           ack_gh=ack_gh, live_head="")
