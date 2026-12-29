@@ -21,3 +21,5 @@ watcher_state.json.heartbeat
 # local install artifacts (pip install . drops these in-tree)
 build/
 *.egg-info/
+
+docker/.env

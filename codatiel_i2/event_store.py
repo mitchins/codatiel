@@ -440,24 +440,23 @@ class Store:
 
     def delivery_reopen_draft(self, delivery_id: str,
                               now: float | None = None) -> dict:
-        """Supersede a deferred skipped:draft row for a readiness rerun.
-
-        Narrow escape from replay protection: only a terminal
-        skipped:draft decision (or a skipped:replay wrapper preserving
-        it as the original decision) may be reclaimed to in_progress.
-        Every other decision is left untouched and the row returned.
+        """Reclaim a zero-cost draft or permission deferral after eligibility
+        returns. Unwrap replays atomically. An empty result lost the race.
         """
         ts = time.time() if now is None else now
         try:
             self.cx.execute(_BEGIN)
-            self.cx.execute(
+            updated = self.cx.execute(
                 "UPDATE deliveries SET decision='in_progress',"
-                " reason='readiness transition re-claimed from draft"
-                " deferral', cost_usd=NULL, received_ts=?"
-                " WHERE delivery_id=? AND (decision='skipped:draft'"
-                " OR decision='skipped:replay')",
+                " reason='Eligibility restored', cost_usd=NULL, received_ts=?"
+                " WHERE delivery_id=? AND COALESCE(cost_usd,0)=0 AND"
+                " (CASE WHEN decision='skipped:replay' THEN"
+                " json_extract(detail,'$.original_decision') ELSE decision END)"
+                " IN ('skipped:draft','skipped:paused','skipped:not-allowlisted','skipped:unverified')",
                 (ts, delivery_id))
             self.cx.execute(_COMMIT)
+            if not updated.rowcount:
+                return {}
         except Exception as exc:
             try:
                 self.cx.execute(_ROLLBACK)

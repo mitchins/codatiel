@@ -90,6 +90,8 @@ class FakeGH:
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     monkeypatch.setenv(C.SWITCH_ENV, "on")
+    from tests.scope_helpers import grant
+    grant(tmp_path)
     st = S.Store(tmp_path / "events.sqlite")
     st.meta_set(C.ARMED_META_KEY, "1000.0")
     yield st
@@ -297,6 +299,8 @@ def _cfg_store(tmp_path, monkeypatch, root, cap="20.0"):
     _env(monkeypatch, tmp_path, root, cap)
     cfg = P.config_from_env()
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    from tests.scope_helpers import grant
+    grant(cfg.state_dir)
     store = S.Store(cfg.state_dir / "events.sqlite")
     P.enable(cfg=cfg, store=store, discover=lambda r: ([], ""))
     return cfg, store
@@ -546,6 +550,8 @@ def test_stale_head_never_replaces_live_status(store):
 # never fire for a head the checkpoint shows as reviewed or in flight.
 
 def _armed_store(tmp_path):
+    from tests.scope_helpers import grant
+    grant(tmp_path)
     st = S.Store(tmp_path / "g.sqlite")
     st.meta_set(C.ARMED_META_KEY, "1.0")
     return st

@@ -185,8 +185,11 @@ def test_pause_between_begin_and_authorize_holds(tmp_path):
     _budgets(conn, cycle=10.0)
     _verify(conn, 1, "a" * 40)
     (eff,) = _succeeded_effect(conn, 1, "a" * 40, "comment")
+    denied = q.Policy(allowed_repos=())
+    assert q.begin_effect(conn, eff["id"], now=1000.0, policy=denied) is None
     leased = q.begin_effect(conn, eff["id"], now=1000.0)
     assert leased is not None
+    assert not q.authorize_send(conn, leased, now=1000.0, policy=denied)
     # The operator pauses while the read-only lookup is in flight: the
     # POST intent gate holds instead of racing the send.
     assert q.authorize_send(conn, leased, now=1000.0,

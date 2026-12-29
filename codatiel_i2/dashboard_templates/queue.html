@@ -1,0 +1,26 @@
+<section aria-label="Current review coverage">
+<h2>Current pull requests</h2>
+{% if d.get("coverage_warning") %}<p class="warn">{{ d.coverage_warning }}</p>{% endif %}
+{% if d.get("scan_at") %}<p class="note">Last complete scan <time>{{ d.scan_at }}</time></p>{% endif %}
+{% for item in d.get("current", []) %}
+<div class="revision">
+  <div><a href="/pr/{{ item.repo }}/{{ item.pr }}">{{ item.repo }} #{{ item.pr }}</a>
+  <span class="chip {{ item.status }}">{{ item.status|capitalize }}</span></div>
+  <div>Current <a href="{{ item.github_url }}/commits/{{ item.head_sha }}"><code>{{ item.head_sha[:12] }}</code></a>
+  {% if item.last_reviewed_head %} · Last reviewed <a href="{{ item.github_url }}/commits/{{ item.last_reviewed_head }}"><code>{{ item.last_reviewed_head[:12] }}</code></a>{% if item.stale %} (stale){% endif %}
+  {% else %} · No completed review{% endif %}</div>
+  <span class="note">{{ item.reason }}</span>
+  {% if item.reserve and item.remaining %}
+  <details><summary>What happens next?</summary>
+    <p>${{ "%.2f"|format(item.reserve) }} needed to start.
+    {% if item.remaining.monthly_remaining_usd is number %}${{ "%.2f"|format(item.remaining.monthly_remaining_usd) }} left in the cumulative budget.{% endif %}
+    {% if item.remaining.daily_remaining_usd is number %}${{ "%.2f"|format(item.remaining.daily_remaining_usd) }} left today. The daily limit resets at midnight UTC.{% endif %}</p>
+    <p>The cumulative limit does not reset daily. Reviews require a selected repository and an open, ready PR at the current commit.</p>
+    <a href="/spend">See spending and limits</a>
+  </details>
+  {% endif %}
+</div>
+{% else %}
+{% if d.get("scan_at") and not d.get("coverage_warning") %}<p>No open pull requests in scope.</p>{% endif %}
+{% endfor %}
+</section>

@@ -1210,6 +1210,8 @@ def begin_effect(db: sqlite3.Connection, effect_id: int,
                                           or not pol.email_allowed):
             return None
         job = _job_by_id(db, eff["job"])
+        if pol.allowed_repos is not None and (not job or job["repo"] not in pol.allowed_repos):
+            return None
         tgt = (_target(db, job["repo"], job["pr"]) if job else None)
         current = bool(
             job is not None and tgt is not None
@@ -1261,6 +1263,10 @@ def authorize_send(db: sqlite3.Connection, effect: dict,
             raise LeaseLost("no current safe authority to send")
         if row["channel"] == "email" and not pol.email_allowed:
             return False
+        if pol.allowed_repos is not None:
+            job = _job_by_id(db, row["job"])
+            if not job or job["repo"] not in pol.allowed_repos:
+                return False
         last = db.execute(
             "SELECT phase FROM pl_effect_attempts WHERE effect=? "
             "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()

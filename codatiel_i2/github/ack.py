@@ -60,7 +60,7 @@ from codatiel_i2.github import comments as comments_mod
 MARKER_KIND = "codatiel-ack"
 MAX_HISTORY = 4
 
-STATES = ("queued", "deferred", "in_progress", "completed", "superseded",
+STATES = ("queued", "deferred", "in_progress", "completed", "inconclusive", "superseded",
           "failed")
 
 _STATE_LABEL = {
@@ -68,6 +68,7 @@ _STATE_LABEL = {
     "deferred": "deferred",
     "in_progress": "review running",
     "completed": "reviewed",
+    "inconclusive": "inconclusive",
     "superseded": "superseded",
     "failed": "failed",
 }
@@ -77,6 +78,7 @@ _LABEL_TO_STATE = {
     "deferred": "deferred",
     "review running": "in_progress",
     "reviewed": "completed",
+    "inconclusive": "inconclusive",
     "superseded": "superseded",
     "failed": "failed",
 }
@@ -89,6 +91,7 @@ _STATE_RANK = {
     "queued": 1,
     "in_progress": 2,
     "completed": 3,
+    "inconclusive": 3,
     "superseded": 3,
     "failed": 3,
 }
@@ -96,7 +99,7 @@ _STATE_RANK = {
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEAD_RE = re.compile(r"`([0-9a-f]{7,40})`")
 _STATUS_RE = re.compile(
-    r"^(queued|deferred|review running|reviewed|superseded|failed)"
+    r"^(queued|deferred|review running|reviewed|inconclusive|superseded|failed)"
     r"\b[.:]?\s*(.*)$")
 
 
@@ -252,7 +255,7 @@ def _enrich_history(store: Any, repo: str, pr: int,
     """
     out: list[tuple[str, str, str]] = []
     for h, s, d in history:
-        if s == "completed":
+        if s in ("completed", "inconclusive"):
             out.append((h, s, d))
             continue
         try:
@@ -264,6 +267,9 @@ def _enrich_history(store: Any, repo: str, pr: int,
             continue
         try:
             detail = json.loads(row.get("detail") or "{}")
+            if detail.get("review_status") == "inconclusive":
+                out.append((str(row.get("head_sha") or h), "inconclusive", ""))
+                continue
             run_id = str(detail.get("run_id") or "")
             pub = store.publication_get(
                 repo, int(pr), str(row.get("head_sha") or ""), run_id) \
@@ -428,6 +434,9 @@ def _sync_ack(*, repo: str, pr: int, head: str, state: str,
         return {"outcome": "refused",
                 "reason": "GitHub comments not armed; ack HOLD",
                 "repo": repo, "pr": pr_int, "head_sha": head}
+    from codatiel_i2.scope import publication_allowed
+    if not publication_allowed(store, repo, "status"):
+        return {"outcome": "refused", "reason": "Status comments are off for this repository"}
     call = gh or comments_mod.real_gh
     try:
         comments = comments_mod.list_issue_comments(repo, pr_int, call
@@ -475,6 +484,8 @@ def _sync_ack(*, repo: str, pr: int, head: str, state: str,
                            f"closed/merged PRs"),
                 "repo": repo, "pr": pr_int, "head_sha": head}
     live_sha = str(live.get("head_sha") or "")
+    if not publication_allowed(store, repo, "status", live=live):
+        return {"outcome": "refused", "reason": "Status permission changed"}
     # Currency rule: an obsolete head never replaces the live head's
     # status. The obsolete outcome joins the history instead; the live
     # head stays current (re-rendered losslessly, link included).

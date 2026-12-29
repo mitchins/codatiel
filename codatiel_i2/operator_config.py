@@ -8,8 +8,9 @@ operator editing JSON by hand) can manage. Track A (publisher +
 spend-limit settings on its own branch) will be reconciled to read this
 file at promotion time; the contract implemented here is:
 
-* The worker reads ``operator.json`` when present, otherwise it behaves
-  exactly as before (env configuration only).
+* Installation access and environment limits never grant review consent.
+  Managed installations use ``scope.json``. Legacy workers require explicit
+  enabled repository entries in ``operator.json``.
 * Reads never touch secret values: no ``*_KEY``/``*_TOKEN``/``*_SECRET``
   value is ever loaded by this module. Secrets stay in env files.
 * Every write is validated (negatives, unknown repos, unknown profiles
@@ -39,7 +40,7 @@ Precedence (env vs file) — documented once, enforced in one place:
   else the pipeline default. File values are restricted to the fixed
   pipeline choices and can never bypass spend/review contracts (the
   profile only selects between the two qualified pipelines; ceilings,
-  reserves, no-retry and no-PR-comment rules are untouched).
+  reserves and publication gates are independent).
 * Upstream OpenAI project limit: DISPLAY ONLY. Never enforced, never
   fetched with admin credentials, never conflated with the Codatiel
   ledger. It exists so the operator can eyeball headroom in one place.
@@ -49,6 +50,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import time
@@ -117,7 +119,7 @@ class OperatorSettings:
     per_pr_breaker_usd: float | None = None
     alert_thresholds: dict = field(
         default_factory=lambda: dict(DEFAULT_ALERT_THRESHOLDS))
-    # repo slug -> enabled flag. Empty dict = no file constraint.
+    # Legacy explicit selections. Empty always denies all.
     repos: dict[str, bool] = field(default_factory=dict)
     pause_reviews: bool = False
     pause_github_comments: bool = True
@@ -174,7 +176,10 @@ def state_dir_from_env(explicit: str | None = None) -> Path | None:
     """Resolve the env state dir without reading any secret values."""
     if explicit:
         return Path(explicit)
-    for env_name in ("CODATIEL_DEV_STATE", "CODATIEL_TEST_STATE"):
+    active = os.getenv("CODATIEL_ENV", "").upper()
+    keys = (("CODATIEL_" + active + "_STATE",) if active in ("TEST", "DEV")
+            else ("CODATIEL_DEV_STATE", "CODATIEL_TEST_STATE"))
+    for env_name in keys:
         raw = (os.environ.get(env_name, "") or "").strip()
         if raw:
             return Path(raw)
@@ -185,7 +190,8 @@ def state_dir_from_env(explicit: str | None = None) -> Path | None:
 
 
 def _is_num(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
 
 
 def validate_doc(doc: Any,
@@ -421,8 +427,8 @@ def save(state_dir: Path | str, patch: dict[str, Any], *,
          known_repos: list[str] | None = None) -> OperatorSettings:
     """Validate, atomically persist, and audit-log a settings change.
 
-    ``patch`` merges over the current file (top level; ``repos``
-    merges per-repo so toggling one repo never drops the rest).
+    A submitted repository selection replaces the whole prior selection.
+    An unrelated patch leaves the selection alone.
     Raises OperatorConfigError with every validation error; rejected
     attempts are audit-logged too.
     """
@@ -441,13 +447,7 @@ def save(state_dir: Path | str, patch: dict[str, Any], *,
             raise OperatorConfigError(
                 "repos patch must be an object mapping "
                 "'owner/repo' to true/false")
-        merged_repos = dict(merged.get("repos") or {})
-        for slug, enabled in repos_patch.items():
-            if enabled is None:
-                merged_repos.pop(slug, None)
-            else:
-                merged_repos[slug] = enabled
-        merged["repos"] = merged_repos
+        merged["repos"] = dict(repos_patch)
     merged.pop("present", None)
     errors = validate_doc(merged, known_repos=known_repos)
     if errors:
@@ -520,8 +520,6 @@ def effective_spend_caps(settings: OperatorSettings, *,
 def effective_repos(settings: OperatorSettings,
                     env_repos: list[str]) -> list[str]:
     """Effective allowlist: env ∩ file-enabled. File only narrows."""
-    if not settings.present or not settings.repos:
-        return list(env_repos)
     return [r for r in env_repos if settings.repos.get(r) is True]
 
 
@@ -544,13 +542,20 @@ def email_sending_allowed(settings: OperatorSettings) -> bool:
 def apply_to_event_config(cfg: Any) -> Any:
     """Return a copy of an EventConfig with operator.json applied.
 
-    Absent file = unchanged config. Invalid file = loud
+    Absent file leaves the other limits at their environment values. Invalid file = loud
     OperatorConfigError (worker must refuse, never guess).
     """
-    settings, source = load(cfg.state_dir,
-                            known_repos=list(cfg.repos or []))
+    from codatiel_i2 import scope
+    settings, source = load(cfg.state_dir, known_repos=(
+        None if scope.managed(cfg.state_dir) else list(cfg.repos or [])))
+    try:
+        cfg = replace(cfg, repos=scope.effective(cfg.state_dir, cfg.repos, settings))
+    except (KeyError, OSError, ValueError, TypeError) as e:
+        raise OperatorConfigError("Invalid repository scope") from e
     if source == "absent":
-        return replace(cfg, operator_source="env")
+        return replace(cfg, operator_source="env", reserve_usd=(
+            cfg.whole_pr_ceiling_usd if scope.managed(cfg.state_dir) and cfg.env == "dev"
+            else cfg.reserve_usd))
     caps = effective_spend_caps(
         settings, env_monthly_usd=cfg.spend_cap_usd,
         env_per_pr_usd=(cfg.whole_pr_ceiling_usd
@@ -571,6 +576,8 @@ def apply_to_event_config(cfg: Any) -> Any:
         email_enabled=email_sending_allowed(settings),
         operator_source="file",
     )
+    if scope.managed(cfg.state_dir) and cfg.env == "dev":
+        cfg = replace(cfg, reserve_usd=cfg.whole_pr_ceiling_usd)
     return cfg
 
 
@@ -645,17 +652,15 @@ def ingest_gate(cfg: Any, store: Any, ev: dict[str, Any],
     effective daily budget. (Monthly/per-PR caps stay enforced by the
     existing pipeline checks on the narrowed cfg.)
     """
+    from codatiel_i2 import scope
     if settings is None:
-        settings, _ = load(cfg.state_dir,
-                            known_repos=list(cfg.repos or []))
+        settings, _ = load(cfg.state_dir)
     if settings.present and settings.pause_reviews:
         return {"decision": "skipped:paused",
                 "reason": "operator pause_reviews is set; automatic "
-                          "ingest takes no new reviews (explicit "
-                          "'events review' still available)"}
+                          "ingest takes no new reviews"}
     repo = str(ev.get("repo") or "")
-    if repo and repo not in effective_repos(
-            settings, list(cfg.repos or [])):
+    if repo and repo not in scope.effective(cfg.state_dir, cfg.repos, settings):
         return {"decision": "skipped:not-allowlisted",
                 "reason": f"repo {repo!r} is not in the effective "
                           "operator allowlist; refusing (no inference, "

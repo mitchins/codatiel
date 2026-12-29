@@ -267,6 +267,10 @@ def test_shared_luna_spend_counts(tmp_path, monkeypatch):
 def test_off_path_golden_equivalence(tmp_path, monkeypatch):
     """Default off: shared and fixed paths produce identical results."""
     from codatiel_i2.semdup_dev import editorial_shadow as ES2
+    # Pair IDs include the revision. Give both repositories identical
+    # commit timestamps even when construction crosses a second boundary.
+    for field in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
+        monkeypatch.setenv(field, "2025-01-01T00:00:00Z")
     results = []
     for i, flag in enumerate((None, "1")):
         sub = tmp_path / f"case{i}"

@@ -1,0 +1,12 @@
+*
+!pyproject.toml
+!docker/
+docker/*
+!docker/Dockerfile
+!docker/requirements.txt
+!docker/entrypoint.sh
+!codatiel_i2/
+**/__pycache__/
+**/*.pyc
+**/*.env
+**/*.pem

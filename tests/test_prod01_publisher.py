@@ -119,6 +119,8 @@ def _make_run(tmp_path: Path, name="run", *, status="complete",
 
 @pytest.fixture
 def store(tmp_path: Path):
+    from tests.scope_helpers import grant
+    grant(tmp_path)
     st = S.Store(tmp_path / "events.sqlite")
     yield st
     st.close()

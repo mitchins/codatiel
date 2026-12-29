@@ -42,6 +42,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import subprocess
 import time
@@ -148,6 +149,12 @@ def config_from_env() -> EventConfig:
     state_dir = Path(os.environ.get(prefix + "STATE",
                                     f"./{env}_events_state"))
     repos = _env_list(prefix + "REPOS")
+    if not repos and os.environ.get("CODATIEL_REPOSITORY_SOURCE") == "installation":
+        from codatiel_i2 import scope, operator_config as oc
+        try:
+            repos = scope.inventory_names(state_dir)
+        except (OSError, ValueError, TypeError, KeyError, oc.OperatorConfigError) as err:
+            raise store_mod.StoreError("Cannot verify repository inventory") from err
     default_cap = 20.0 if env == "test" else 5.0
     try:
         cap = float(os.environ.get(prefix + "SPEND_CAP_USD",
@@ -156,7 +163,7 @@ def config_from_env() -> EventConfig:
                                            str(PROJECT_CAP_USD)))
     except ValueError:
         raise store_mod.StoreError("spend caps must be numeric")
-    if cap <= 0 or project_cap <= 0:
+    if not all(math.isfinite(c) and c > 0 for c in (cap, project_cap)):
         raise store_mod.StoreError("spend caps must be positive")
     other_prefix = "CODATIEL_DEV_" if env == "test" else "CODATIEL_TEST_"
     other_default = 5.0 if env == "test" else 20.0
@@ -165,7 +172,7 @@ def config_from_env() -> EventConfig:
                                         str(other_default)))
     except ValueError:
         raise store_mod.StoreError("spend caps must be numeric")
-    if cap + other_cap > project_cap:
+    if not math.isfinite(other_cap) or other_cap < 0 or cap + other_cap > project_cap:
         raise store_mod.StoreError(
             f"TEST cap ${cap:.2f} + DEV cap ${other_cap:.2f} exceeds the "
             f"${project_cap:.2f} project ceiling; refusing")
@@ -191,7 +198,7 @@ def config_from_env() -> EventConfig:
                 raise store_mod.StoreError(
                     "CODATIEL_DEV_SEMDUP_MAX_PAIRS / "
                     "CODATIEL_DEV_WHOLE_PR_CEILING_USD must be numeric")
-            if semdup_max_pairs < 0 or whole_pr_ceiling <= 0:
+            if semdup_max_pairs < 0 or not math.isfinite(whole_pr_ceiling) or whole_pr_ceiling <= 0:
                 raise store_mod.StoreError(
                     "semdup max pairs must be >= 0 and the whole-PR "
                     "ceiling must be positive")
@@ -353,6 +360,11 @@ def classify_event(ev: dict, cp: dict | None,
     anchor = reviewed_head or baseline
     head = ev.get("head_sha") or ""
     base = ev.get("base_sha")
+    if status == "grandfathered" and not reviewed_head and head == baseline:
+        return "skipped:unchanged", "Baseline recorded. Waiting for changes.", ctx
+    if (reviewed_head and head == reviewed_head and base
+            and base != cp.get("last_reviewed_base") and status == "reviewed"):
+        return "skipped:unchanged", "Target base moved without a new PR commit", ctx
     if status == "in_progress":
         ctx["inflight"] = True
         return "review_incremental", \
@@ -880,8 +892,12 @@ def _is_readiness_rerun(ev: dict, store: store_mod.Store,
         cp = store.checkpoint_get(ev["repo"], int(ev["pr_number"]))
     except Exception:
         return False
-    return (cp is not None and cp.get("status") == "draft"
-            and not cp.get("last_reviewed_head"))
+    return bool(cp and (cp.get("status") == "draft" or
+                        (cp.get("status") == "grandfathered" and cp.get("baseline_head") != ev.get("head_sha")) or
+                        (cp.get("last_reviewed_head") and
+                         cp.get("queued_head") == ev.get("head_sha")))
+                and _same_generation(ev, prior)
+                and _head_unreviewed(store, ev, ev.get("head_sha")))
 
 
 def _prior_retry_attempts(prior: dict) -> int:
@@ -1053,6 +1069,7 @@ def _provenance_detail(*, repo: str, pr: int, base: str, head: str,
         detail["diff_sha"] = info.get("diff_sha")
         detail["files"] = info.get("files")
     if result is not None:
+        detail["review_status"] = result.get("status")
         run_dir = result.get("run_dir") or ""
         if run_dir:
             detail["run_dir"] = run_dir
@@ -1228,15 +1245,31 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
         # None and the real gh CLI applies under the HOLD gates.
         ev = dict(ev, _ack_gh=ack_gh)
     store.require_enabled()
+    from codatiel_i2 import scope, operator_config as oc
+    if ev["repo"] not in cfg.repos:
+        raise store_mod.StoreError("Repository outside configured scope")
+    if scope.managed(cfg.state_dir):
+        if not scope.permits(cfg.state_dir, ev["repo"]):
+            raise store_mod.StoreError("Review permission revoked or paused")
+        gate = oc.ingest_gate(cfg, store, ev)
+        if gate:
+            return _record(store, ev, gate["decision"], gate["reason"], 0.0, now=now)
     prior = store.delivery_get(ev["delivery_id"])
     if prior is not None and prior.get("decision") not in ("in_progress",):
-        if _is_readiness_rerun(ev, store, prior):
+        resumed = (_original_outcome(prior)[0] in
+                   ("skipped:paused", "skipped:not-allowlisted", "skipped:unverified")
+                   and not _prior_carries_spend(prior) and _same_generation(ev, prior)
+                   and not ev.get("closed") and ev.get("draft") is False
+                   and _head_unreviewed(store, ev, ev["head_sha"])
+                   and _head_still_live(ev, ev["head_sha"]))
+        if resumed or _is_readiness_rerun(ev, store, prior):
             # Draft->ready readiness transition re-ingested under the
             # same poller delivery ID (same head, draft now false): the
             # deferred skipped:draft row is superseded and the event is
             # processed as new work. Every other repeat stays a blocked
             # replay with no inference.
-            store.delivery_reopen_draft(ev["delivery_id"], now=now)
+            if not store.delivery_reopen_draft(ev["delivery_id"], now=now):
+                return store.delivery_get(ev["delivery_id"])
             prior = None
         else:
             # Webhook retry / worker restart: the stored decision stands
@@ -1245,7 +1278,11 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
             # draft readiness transition, and a bounded budget retry of
             # a pure ceiling refusal (same head, still live, budget
             # re-checked downstream).
-            if _is_budget_retry(ev, store, prior):
+            if (_ceiling_original_decision(prior) == "skipped:ceiling"
+                    and not ev.get("closed") and not ev.get("draft")
+                    and (totals := store.spend_totals())["settled_usd"]
+                    + totals["reserved_usd"] + cfg.reserve_usd <= cfg.spend_cap_usd
+                    and _is_budget_retry(ev, store, prior)):
                 attempt = _prior_retry_attempts(prior) + 1
                 reopened, won = store.delivery_reopen_budget(
                     ev["delivery_id"], attempt=attempt,
@@ -1283,8 +1320,11 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
             store, ev, "needs_attention:unmapped_push",
             "push event maps to no known PR branch; refusing to guess "
             "identity (no inference, no spend)", None, now=now)
+    # The installation poller records pre-consent baselines separately for
+    # each repository. Its first successful scan may be later than consent.
     decision, reason, ctx = classify_event(
-        ev, cp, store.require_enabled())
+        ev, cp, "" if scope.managed(cfg.state_dir) and ev["delivery_id"].startswith("poll-")
+        else store.require_enabled())
     if decision.startswith("skipped:") or decision.startswith(
             "needs_attention:"):
         if decision == "skipped:draft" and ev.get("pr_number"):
@@ -1342,6 +1382,10 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
             f"head once budget is available (same head, live-head "
             f"confirmed, max {BUDGET_RETRY_MAX_ATTEMPTS} attempts)", 0.0, now=now)
     live = get_live_head(ev["repo"], pr)
+    if not live and os.getenv("CODATIEL_MANAGED") == "1":
+        return _finalize_delivery(store, ev, "skipped:unverified",
+                                  "Cannot verify the current PR head. Rechecking next scan.",
+                                  0.0, now=now)
     if live is not None and live != to_sha:
         # PROD-02: the event's head is no longer the PR's head (older
         # poll/event, or a stale queued drain). Reviewing it would redo
@@ -1423,6 +1467,12 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
         except Exception:
             return False
 
+    if scope.managed(cfg.state_dir) and not scope.permits(cfg.state_dir, ev["repo"]):
+        store.settle(cfg.reserve_usd, 0.0, holder=_claimed_auto_run)
+        store.release_claim(ev["repo"], pr, "Review permission changed",
+                            base=from_sha, head=to_sha, claim_run=_claimed_auto_run)
+        return _finalize_delivery(store, ev, "skipped:paused",
+                                  "Review permission changed", 0.0, now=now)
     result = run_review_for_range(
         cfg=cfg, repo=ev["repo"], pr=pr, base=from_sha, head=to_sha,
         kind=kind, repo_path=access.path,
@@ -1443,7 +1493,8 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
     live_after = (get_live_head(ev["repo"], pr)
                   if ev.get("pr_number") else None)
     # Latch: earlier positive stale observation stands when final lookup is unknown
-    stale_unresolved = live_after is None and bool(_stale_observed)
+    stale_unresolved = not live_after and (bool(_stale_observed)
+                                           or os.getenv("CODATIEL_MANAGED") == "1")
     if not owned or stale_unresolved or (live_after is not None and live_after != to_sha):
         # PROD-02: the head went stale while inference ran (or another
         # run owns the checkpoint). This run must not seal, must not
@@ -1549,10 +1600,13 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
                     (_safe / "semdup.json").write_text(json.dumps(_tmp, indent=1), encoding="utf-8")
         except Exception:
             pass
-    notified, notify_detail = _notify(cfg, run_dir or "",
-                        result["status"], transport,
-                        context=(f"{cfg.env}:{ev['repo']}#{pr}"
-                                 if cfg.env == "dev" else None))
+    if (scope.managed(cfg.state_dir) or transport is None) and not scope.permits(
+            cfg.state_dir, ev["repo"], "email", recipients=cfg.notify_to, sender=cfg.notify_sender):
+        notified, notify_detail = False, "Email off for this repository or destination"
+    else:
+        notified, notify_detail = _notify(cfg, run_dir or "", result["status"], transport,
+                            context=(f"{cfg.env}:{ev['repo']}#{pr}"
+                                     if cfg.env == "dev" else None))
     # Record email deliveries for actually delivered findings
     if notified:
         try:
@@ -1661,6 +1715,9 @@ def _drain_queued(*, cfg, store, ev, pr, to_sha, queued, final,
     cannot wait on an unrelated future event.
     """
     qb, qh = queued
+    from codatiel_i2 import scope
+    if cfg is not None and scope.managed(cfg.state_dir) and not scope.permits(cfg.state_dir, ev["repo"]):
+        return final
     live_q = get_live_head(ev["repo"], pr)
     stale_q = live_q is not None and live_q != qh
     if not stale_q and live_q is None and qh != to_sha:
@@ -1688,7 +1745,7 @@ def _drain_queued(*, cfg, store, ev, pr, to_sha, queued, final,
                 "no inference, no email", 0.0, now=now)
         return final
     follow = dict(ev, delivery_id=ev["delivery_id"] + ":drain",
-                  base_sha=to_sha, head_sha=qh, before_sha=to_sha,
+                  base_sha=ev.get("base_sha") or to_sha, head_sha=qh, before_sha=to_sha,
                   action="synchronize")
     sub = store.delivery_get(follow["delivery_id"])
     if sub is None:
@@ -1953,6 +2010,8 @@ def _ack_for_terminal(store: store_mod.Store, ev: dict, decision: str,
     """Map a terminal delivery decision to an ack state (silent when the
     decision carries no visibility meaning)."""
     state = ACK_DECISION_STATE.get(decision)
+    if state == "completed" and (detail or {}).get("review_status") == "inconclusive":
+        state = "inconclusive"
     if state is None:
         return
     try:
@@ -2049,7 +2108,9 @@ def _notify(cfg: EventConfig, run_dir: str, status: str,
         receipt = service_mod.deliver_shadow(
             run_dir, to=list(cfg.notify_to), sender=cfg.notify_sender,
             transport=transport, context=context)
-        return bool(receipt), "delivered"
+        if service_mod._receipt_delivered(receipt.get("transport_receipt"), len(cfg.notify_to)):
+            return True, "accepted by transport"
+        return False, "preview only" if receipt.get("preview") else "email acceptance unconfirmed"
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
 

@@ -187,6 +187,8 @@ def _explicit_run(tmp_path, monkeypatch, repo, *, head, base,
     from codatiel_i2 import cli as cli_mod
     from codatiel_i2 import event_pipeline as P
     _env(monkeypatch, tmp_path, repo["repo"])
+    from codatiel_i2 import operator_config
+    operator_config.save(tmp_path / "estate", {"repos": {"o/r": True}})
     cfg = P.config_from_env()
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     store = S.Store(cfg.state_dir / "events.sqlite")
@@ -484,6 +486,8 @@ def test_explicit_review_pin_replaced_midflight(
     from codatiel_i2 import event_pipeline as P
     repo = two_commit_repo
     _env(monkeypatch, tmp_path, repo["repo"])
+    from codatiel_i2 import operator_config
+    operator_config.save(tmp_path / "estate", {"repos": {"o/r": True}})
     cfg = P.config_from_env()
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     store = S.Store(cfg.state_dir / "events.sqlite")
@@ -739,6 +743,8 @@ def _explicit_base(tmp_path, monkeypatch, repo):
     from tests.test_prod01_lifecycle import _env
     from codatiel_i2 import event_pipeline as P
     _env(monkeypatch, tmp_path, repo["repo"])
+    from codatiel_i2 import operator_config
+    operator_config.save(tmp_path / "estate", {"repos": {"o/r": True}})
     cfg = P.config_from_env()
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     store = S.Store(cfg.state_dir / "events.sqlite")

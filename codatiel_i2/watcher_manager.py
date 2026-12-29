@@ -349,7 +349,8 @@ class Manager:
             repos, err = self.list_repos()
             if repos is None:
                 raise S.StoreError(f"repo listing failed: {err}")
-            repos = [r for r in repos if r not in set(self.cfg.exclude)]
+            allowed = set(self.cfg.repos or ()) - set(self.cfg.exclude)
+            repos = [r for r in repos if r in allowed]
         elif self.cfg.repos is not None:
             repos = [r for r in self.cfg.repos
                      if r not in set(self.cfg.exclude)]
@@ -451,7 +452,7 @@ class Manager:
         # Pre-dispatch re-confirmation runs here: the head must still be
         # current and the PR open and unpaused, or the row waits, moves,
         # or is cancelled instead of dispatching.
-        pairs.extend(self._due_settled_pairs(out))
+        pairs.extend(self._due_settled_pairs(out, set(repos)))
         admitted = 0
         # Drain previously queued pairs first (oldest), revalidating at
         # dispatch; then admit newly eligible pairs into remaining cap.
@@ -463,7 +464,7 @@ class Manager:
         paused = set(self.store.paused_repos())
         backlog = [b for b in
                    self.store.queued_pairs(self.cfg.per_poll_cap)
-                   if b["repo"] not in paused]
+                   if b["repo"] in repos and b["repo"] not in paused]
         todo: list[tuple[str, int, str, str]] = [
             (b["repo"], b["pr"], b["base"], b["head"]) for b in backlog]
         for repo, vpr in pairs:
@@ -519,7 +520,7 @@ class Manager:
             if self._stop or admitted >= self.cfg.per_poll_cap + 3:
                 break
             repo2, number2, base2, head2, rd = row
-            if repo2 in sweep_paused:
+            if repo2 not in repos or repo2 in sweep_paused:
                 continue
             dl = self.store.cx.execute(
                 "SELECT status FROM deliveries WHERE run_dir=? "
@@ -565,7 +566,7 @@ class Manager:
         return out
 
     # -- settle ---------------------------------------------------------
-    def _due_settled_pairs(self, out: dict) -> list[tuple[str, Any]]:
+    def _due_settled_pairs(self, out: dict, repos: set[str]) -> list[tuple[str, Any]]:
         """Release due pending rows into the dispatch flow.
 
         Returns (repo, ValidatedPR) pairs whose quiet period has elapsed,
@@ -578,6 +579,8 @@ class Manager:
         due: list[tuple[str, Any]] = []
         waiting = moved = cancelled = 0
         for pend in self.store.list_pending():
+            if pend["repo"] not in repos and pend["repo"] not in self.store.paused_repos():
+                continue
             decision, vpr, note = self._settle_decision(pend, now)
             if decision == "due" and vpr is not None:
                 due.append((pend["repo"], vpr))
@@ -740,6 +743,9 @@ class Manager:
         # for manual backfill which routes through here.
         if repo in self.store.paused_repos():
             rec["suppressed"] = "repo paused"
+            return rec
+        if repo not in self.repo_list():
+            rec["suppressed"] = "outside repository selection"
             return rec
         live, reason = self.revalidate(repo, number, base, head)
         if live is None:
@@ -926,6 +932,8 @@ class Manager:
         # sweep retries the same bytes after resume.
         if vpr.repo in self.store.paused_repos():
             return {"emailed": False, "delivery": "repo-paused"}
+        if vpr.repo not in self.repo_list():
+            return {"emailed": False, "delivery": "outside repository selection"}
         identity = {"repo": vpr.repo, "number": vpr.number,
                     "url": vpr.url, "base": vpr.base_sha,
                     "head": vpr.head_sha}

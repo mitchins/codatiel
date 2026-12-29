@@ -1,58 +1,61 @@
-# Codatiel v0.1.0 — Portainer/Docker Compose stack.
-#
-# Deploy: in Portainer, Stacks > Add stack, paste this file (or point at
-# the repo path), attach an env file based on docker/.env.example,
-# deploy. No inbound ports: the watcher polls GitHub outbound only.
-#
-# Persistent volumes hold state, checkouts, run/evidence artifacts,
-# delivery records and feedback. Never store /tmp paths here: the
-# container filesystem is ephemeral.
+name: codatiel
+x-runtime: &runtime
+  image: codatiel-i2:${CODATIEL_VERSION:-local}
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+  restart: unless-stopped
+  volumes:
+    - state:/data/state
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "5"}
 
-name: codatiel-v010
+x-shared: &shared
+  CODATIEL_MANAGED: "1"
+  CODATIEL_ENV: dev
+  CODATIEL_DEV_STATE: /data/state
+  CODATIEL_REPOSITORY_SOURCE: installation
+  CODATIEL_DEV_REPOS: ${CODATIEL_DEV_REPOS:-}
+  CODATIEL_DEV_SPEND_CAP_USD: ${CODATIEL_DEV_SPEND_CAP_USD:-5}
+  CODATIEL_DEV_WHOLE_PR_CEILING_USD: ${CODATIEL_DEV_WHOLE_PR_CEILING_USD:-2}
+  CODATIEL_DEV_TO: ${CODATIEL_DEV_TO:-}
+  CODATIEL_DEV_SENDER: ${CODATIEL_DEV_SENDER:-}
+  CODATIEL_GITHUB_COMMENTS: ${CODATIEL_GITHUB_COMMENTS:-off}
+  CODATIEL_EVENTS_TRANSPORT: ${CODATIEL_EVENTS_TRANSPORT:-fixture}
+  REVIEW_PIPELINE: ${REVIEW_PIPELINE:-terra_luna_additive}
 
 services:
-  watcher:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-    # Immutable reference: commit tag of the deployed source. The moving
-    # :0.1.0 tag may trail for continuity but never decides what runs.
-    image: codatiel-i2:1bf180e
-    container_name: codatiel-watcher
-    restart: unless-stopped
-    env_file:
-      - path: ./codatiel-v010.env
-        required: true
-    volumes:
-      - codatiel-state:/data/state
-      - codatiel-runs:/data/runs
-      - codatiel-work:/data/work
-      - codatiel-feedback:/data/feedback
-      # Owner-placed PEM, read-only. Key bytes never enter env, image or logs.
-      - type: bind
-        source: ${PEM_PATH:-/home/mitch/mitchins-codatiel-shadow.2026-10-23.private-key.pem}
-        target: /run/secrets/github-app-key.pem
-        read_only: true
+  worker:
+    <<: *runtime
+    command: ["poll"]
     environment:
-      CODATIEL_WATCH_STATE: /data/state/watcher_state.json
-      CODATIEL_WATCH_RUNS: /data/runs
-      CODATIEL_WATCH_WORK: /data/work
-      GITHUB_APP_PRIVATE_KEY_PATH: /run/secrets/github-app-key.pem
-    command: ["watcher", "daemon"]
-    logging:
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "5"
+      <<: *shared
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:?Set GITHUB_APP_ID}
+      GITHUB_INSTALLATION_ID: ${GITHUB_INSTALLATION_ID:?Set GITHUB_INSTALLATION_ID}
+      GITHUB_APP_PRIVATE_KEY_PATH: /run/secrets/github_app_key
+      SMTP2GO_API_KEY: ${SMTP2GO_API_KEY:-}
+    secrets: [github_app_key]
+  dashboard:
+    <<: *runtime
+    command: ["dashboard-container"]
+    environment: *shared
+    ports: ["127.0.0.1:8487:8487"]
+    networks: [dashboard]
     healthcheck:
-      test: ["CMD", "codatiel-i2", "watcher", "status"]
-      interval: 5m
-      timeout: 60s
-      start_period: 2m
-      retries: 2
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8487/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
+networks:
+  dashboard:
+    # A dedicated bridge keeps the worker off the dashboard network.
+    # An internal-only bridge suppresses publishing even the loopback port.
+    driver: bridge
 volumes:
-  codatiel-state:
-  codatiel-runs:
-  codatiel-work:
-  codatiel-feedback:
+  state:
+secrets:
+  github_app_key:
+    file: ${PEM_PATH:?Set PEM_PATH to the GitHub App private key file}

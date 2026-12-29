@@ -102,27 +102,17 @@ def test_no_retry_while_budget_closed_and_attempts_bounded(cfg_store, chain,
     cfg, store = cfg_store
     a, b = chain["A"], chain["B"]
     _ceiling_refusal(cfg, store, monkeypatch, 2, a, b, "br1")
-    # Budget still closed: each re-ingest re-drives (live, same head)
-    # but the spend cap refuses again with no inference; the attempt
-    # counter advances exactly once per cycle.
-    for n in range(1, P.BUDGET_RETRY_MAX_ATTEMPTS + 1):
+    for _ in range(P.BUDGET_RETRY_MAX_ATTEMPTS + 2):
         row = _ingest(cfg, store, pr_event("synchronize", 2, a, b), "br1",
                       model_factory=_refusing_factory())
-        assert row["decision"] == "skipped:ceiling", (n, row)
+        assert row["decision"] == "skipped:replay"
+        assert P._prior_retry_attempts(store.delivery_get("br1")) == 0
         assert _runs(cfg) == []
-        got = store.delivery_get("br1")
-        detail = json.loads(got["detail"] or "{}")
-        assert detail.get("budget_retry_attempts") == n, (n, detail)
-    # Attempts exhausted: further duplicates are replay-blocked and the
-    # counter never moves again.
+    cfg.spend_cap_usd = 20
     row = _ingest(cfg, store, pr_event("synchronize", 2, a, b), "br1",
-                  model_factory=_refusing_factory())
-    assert row["decision"] == "skipped:replay", row
-    got = store.delivery_get("br1")
-    assert "ceiling" in (json.loads(got["detail"] or "{}").get(
-        "original_decision") or ""), got
-    assert P._prior_retry_attempts(got) == P.BUDGET_RETRY_MAX_ATTEMPTS
-    assert _runs(cfg) == []
+                  model_factory=_terra_factory())
+    assert row["decision"] == "completed"
+    assert len(_runs(cfg)) == 1
 
 
 def test_no_retry_when_head_moved(cfg_store, chain, monkeypatch):

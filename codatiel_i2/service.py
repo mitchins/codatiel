@@ -1576,16 +1576,17 @@ def _write_failed_run(runs_root: Path, ws: Workspace, changes: list[dict],
             "service_version": SERVICE_VERSION}
 
 
-def _receipt_delivered(receipt: Any) -> bool:
+def _receipt_delivered(receipt: Any, count: int = 1) -> bool:
     """A transport receipt that proves the bytes were accepted."""
-    if not isinstance(receipt, dict):
+    if (not isinstance(receipt, dict) or receipt.get("fixture")
+            or receipt.get("parsed") is False or receipt.get("accepted_by_transport") is False):
         return False
     try:
-        if int(receipt.get("succeeded", 0)) > 0 and int(
-                receipt.get("failed", 0)) == 0:
-            return True
+        if "succeeded" in receipt or "failed" in receipt:
+            return (int(receipt.get("succeeded", 0)) == count > 0
+                    and int(receipt.get("failed", 0)) == 0 and not receipt.get("failures"))
     except (TypeError, ValueError):
-        pass
+        return False
     return receipt.get("ok") is True
 
 
@@ -1674,15 +1675,34 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
                    if html_body is not None else None)
     subj = subject or _default_subject(run_dir, run, context,
                                          bound=_ident)
+    if getattr(transport, "preview", False):
+        preview = {"to": to, "subject": subj, "body": text, "html_body": html_body,
+                   "preview": True, "transport_receipt": transport(to, subj, text, html_body)}
+        write_json(run_dir / "preview.json", preview)
+        return preview
+    from codatiel_i2 import operator_config as oc, scope
+    import os
+    state = oc.state_dir_from_env()
+    if not state and os.getenv("CODATIEL_MANAGED") == "1":
+        raise ValueError("Cannot verify email permissions without the managed state directory")
+    if state and scope.managed(state):
+        if not _ident or not scope.permits(state, _ident["repo_slug"], "email",
+                                           recipients=to, sender=sender):
+            raise ValueError("Email disabled for this repository or recipient")
+    to = list(dict.fromkeys(to))
+    via = "smtp2go" if transport is None else "custom"
     try:
         existing = json.loads((run_dir / "delivery.json").read_text(
             encoding="utf-8"))
     except Exception:  # noqa: BLE001 - no prior delivery on record
         existing = None
     if (not force and isinstance(existing, dict)
+            and existing.get("sender") == sender and existing.get("subject") == subj
+            and sorted(existing.get("to") or []) == sorted(to)
+            and existing.get("transport", "smtp2go") == via
             and existing.get("body_sha256") == body_sha256
             and existing.get("html_sha256") == html_sha256
-            and _receipt_delivered(existing.get("transport_receipt"))):
+            and _receipt_delivered(existing.get("transport_receipt"), len(to))):
         existing = dict(existing)
         existing["delivery"] = "already-delivered"
         write_json(run_dir / "delivery.json", existing)
@@ -1699,7 +1719,7 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
         bound_for_record = _RI.load_identity(run_dir)
     except Exception:  # noqa: BLE001 - record stays unlabeled
         bound_for_record = None
-    record = {"to": to, "sender": sender, "subject": subj,
+    record = {"to": to, "sender": sender, "subject": subj, "transport": via,
               "run_id": run.get("run_id"), "repo": run.get("repo"),
               "identity": bound_for_record,
               "body_sha256": body_sha256, "body": text,
@@ -1709,7 +1729,28 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
     send = transport or (lambda t, s, b, h=None: _smtp2go_send(
         t, sender, s, b, h))
     try:
-        receipt = send(to, subj, text, html_body)
+        if transport is None:
+            # SMTP2GO aggregate counts cannot identify the failed address.
+            # Send and journal separately so a retry skips proven acceptances.
+            receipts = []
+            for address in to:
+                key = _hashlib.sha256(json.dumps(
+                    [via, sender, address, subj, body_sha256, html_sha256]).encode()).hexdigest()
+                receipt_path = run_dir / f"mail-{key}.json"
+                proof = scope.read(receipt_path)
+                if force or not _receipt_delivered(proof):
+                    if state and scope.managed(state) and not scope.permits(
+                            state, _ident["repo_slug"], "email", recipients=to, sender=sender):
+                        raise ValueError("Email permission changed")
+                    proof = send([address], subj, text, html_body)
+                    scope.write(receipt_path, proof)
+                receipts.append(proof)
+            accepted = sum(_receipt_delivered(r) for r in receipts)
+            receipt = receipts[0] if len(receipts) == 1 else {
+                "parsed": True, "succeeded": accepted, "failed": len(to) - accepted,
+                "per_recipient": receipts}
+        else:
+            receipt = send(to, subj, text, html_body)
     except Exception as exc:
         _record_delivery_history(run_dir, {
             "outcome": "transport-error", "subject": subj,
@@ -1719,7 +1760,8 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
     record["transport_receipt"] = receipt
     write_json(run_dir / "delivery.json", record)
     _record_delivery_history(run_dir, {
-        "outcome": "sent", "subject": subj,
+        "outcome": "sent" if _receipt_delivered(receipt, len(to)) else "unconfirmed",
+        "subject": subj,
         "body_sha256": body_sha256,
         "receipt": receipt if isinstance(receipt, dict) else {}})
     return record

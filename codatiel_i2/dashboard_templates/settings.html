@@ -8,29 +8,30 @@
 <form method="post" action="/settings"{% if form_disabled %} aria-disabled="true"{% endif %}>
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 {% if form_disabled %}<fieldset disabled>{% endif %}
-<label>monthly_budget_usd (USD; empty = env default)
+<label>Cumulative budget in USD (blank uses the installation limit)
 <input type="text" name="monthly_budget_usd" value="{{ vals["monthly_budget_usd"] }}"></label>
-<label>daily_budget_usd (USD; empty = no daily budget)
+<label>Daily budget in USD (blank disables the daily limit)
 <input type="text" name="daily_budget_usd" value="{{ vals["daily_budget_usd"] }}"></label>
-<label>per_pr_breaker_usd (USD; empty = env default)
+<label>Maximum per review in USD (blank uses the installation limit)
 <input type="text" name="per_pr_breaker_usd" value="{{ vals["per_pr_breaker_usd"] }}"></label>
-<label>alert warn_frac (0, 1]
+<label>Budget warning threshold (fraction from 0 to 1)
 <input type="text" name="warn_frac" value="{{ vals["warn_frac"] }}"></label>
-<label>alert critical_frac (0, 1], above warn
+<label>Critical threshold (above the warning threshold, up to 1)
 <input type="text" name="critical_frac" value="{{ vals["critical_frac"] }}"></label>
-<label><input type="checkbox" name="pause_reviews"{% if checked.get("pause_reviews") %} checked{% endif %}> pause_reviews</label>
-<label><input type="checkbox" name="pause_github_comments"{% if checked.get("pause_github_comments") %} checked{% endif %}> pause_github_comments</label>
-<label><input type="checkbox" name="email_enabled"{% if checked.get("email_enabled") %} checked{% endif %}> email_enabled</label>
-<label><input type="checkbox" name="email_on_complete"{% if checked.get("email_on_complete") %} checked{% endif %}> email_on_complete</label>
-<label>notify_to (comma-separated; empty = env recipients)
+<label><input type="checkbox" name="pause_reviews"{% if checked.get("pause_reviews") %} checked{% endif %}> Pause reviews</label>
+<label><input type="checkbox" name="pause_github_comments"{% if checked.get("pause_github_comments") %} checked{% endif %}> Pause GitHub comments</label>
+<label><input type="checkbox" name="email_enabled"{% if checked.get("email_enabled") %} checked{% endif %}> Allow email</label>
+<label><input type="checkbox" name="email_on_complete"{% if checked.get("email_on_complete") %} checked{% endif %}> Send a digest after review</label>
+{% if managed %}<p class="note">The worker and each repository must also allow publishing. After changing recipients or sender, confirm email permissions in Repositories.</p>{% endif %}
+<label>Recipients (comma-separated, blank uses installation defaults)
 <input type="text" name="notify_to" value="{{ vals["notify_to"] }}"></label>
-<label>notify_sender (empty = env sender)
+<label>Sender (blank uses the installation default)
 <input type="text" name="notify_sender" value="{{ vals["notify_sender"] }}"></label>
 <label>model_profile (fixed choices only — cannot bypass spend/review contracts)
 <select name="model_profile">{% for c in [""] + profiles %}<option value="{{ c }}"{% if c == vals["model_profile"] %} selected{% endif %}>{{ c or "env default" }}</option>{% endfor %}</select></label>
-<label>repos — one <code>owner/repo</code> per line; append <code>=off</code>
-to disable a repo without removing it (empty = no file constraint, env allowlist stands)
-<textarea name="repos" rows="6">{{ vals["repos"] }}</textarea></label>
+{% if managed %}<p><a href="/repos">Choose repositories and publishing permissions</a></p>
+{% else %}<label>Monitored repositories, one owner/repo per line. Clearing this field disables all reviews.
+<textarea name="repos" rows="6">{{ vals["repos"] }}</textarea></label>{% endif %}
 <label>openai_project_limit_usd (DISPLAY ONLY — never fetched, never enforced)
 <input type="text" name="openai_project_limit_usd" value="{{ vals["openai_project_limit_usd"] }}"></label>
 <label>openai_billing_url
@@ -44,7 +45,7 @@ to disable a repo without removing it (empty = no file constraint, env allowlist
 {% set eff = d.get("effective", {}) %}
 {% if eff.get("available") %}
 <table>
-<tr><th>Monthly cap effective USD</th><td>{{ eff.get("monthly_effective_usd") }}</td></tr>
+<tr><th>Cumulative cap effective USD</th><td>{{ eff.get("monthly_effective_usd") }}</td></tr>
 <tr><th>Daily cap effective USD</th><td>{{ eff.get("daily_effective_usd") }}</td></tr>
 <tr><th>Per-PR breaker effective USD</th><td>{{ eff.get("per_pr_effective_usd") }}</td></tr>
 <tr><th>Pipeline</th><td>{{ eff.get("pipeline") }}</td></tr>

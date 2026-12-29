@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import secrets
 import urllib.parse
 from pathlib import Path
@@ -26,6 +27,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from codatiel_i2 import dashboard_data as DD
 from codatiel_i2 import operator_config as opcfg
+from codatiel_i2 import scope
 
 DEFAULT_PORT = 8487
 DEFAULT_HOST = "127.0.0.1"
@@ -141,12 +143,8 @@ def parse_settings_form(form: dict[str, list[str]]
 def _active_repo_key(state: Path | str) -> str | None:
     """Env repo list matching the served state dir.
 
-    The settings form prefills its editable repository list from the
-    ACTIVE environment (the TEST or DEV list governing the served
-    state), never a concatenation of both: saving a concatenated
-    list would write the wrong environment's repos into
-    operator.json. Returns None when the state dir matches neither
-    configured dir (both lists shown, existing fallback).
+    For diagnostics only. The settings form must never turn access
+    into automatic review consent by prefilling from this list.
     """
     import os as _os
     served = str(state)
@@ -237,22 +235,8 @@ def _settings_form_values(settings: dict[str, Any],
         value = settings.get(key)
         return "" if value is None else str(value)
 
-    repos = settings.get("repos") or {}
-    if not repos:
-        if repo_key is None:
-            # State dir matches neither configured env dir: show both
-            # lists (existing fallback).
-            keys = ("CODATIEL_DEV_REPOS", "CODATIEL_TEST_REPOS")
-        else:
-            keys = (repo_key,)
-        seen: list[str] = []
-        for key in keys:
-            raw = env.get(key, {}).get("value") or ""
-            seen.extend(r.strip() for r in raw.split(",") if r.strip())
-        lines = list(dict.fromkeys(seen))
-    else:
-        lines = [f"{slug}=off" if not enabled else slug
-                 for slug, enabled in sorted(repos.items())]
+    lines = [f"{slug}=off" if not enabled else slug
+             for slug, enabled in sorted((settings.get("repos") or {}).items())]
     thresh = settings.get("alert_thresholds") or {}
     return {
         "monthly_budget_usd": num("monthly_budget_usd"),
@@ -273,6 +257,10 @@ def _settings_form_values(settings: dict[str, Any],
 # -- application factory -------------------------------------------------------
 
 
+def container_app() -> FastAPI:
+    return create_app(os.environ["CODATIEL_DEV_STATE"])
+
+
 def create_app(state_dir: Path | str) -> FastAPI:
     """Build the dashboard app bound to one state dir (read-only)."""
     state = Path(state_dir)
@@ -291,10 +279,11 @@ def create_app(state_dir: Path | str) -> FastAPI:
     def render(name: str, status_code: int = 200,
                **ctx: Any) -> HTMLResponse:
         ctx.setdefault("nav", [
-            ("Overview", "/"), ("Repositories", "/repos"),
+            ("Repositories", "/repos"), ("Overview", "/overview"),
             ("Spend", "/spend"), ("Efficiency", "/efficiency"),
             ("Ops", "/ops"), ("Settings", "/settings")])
         ctx.setdefault("ledger_label", DD.LEDGER_LABEL)
+        ctx.setdefault("managed", scope.managed(state))
         return HTMLResponse(_env.get_template(name).render(**ctx),
                             status_code=status_code)
 
@@ -307,10 +296,30 @@ def create_app(state_dir: Path | str) -> FastAPI:
             "poller": DD.poll_status(poll).get("state")})
 
     @app.get("/")
+    def home():
+        if scope.managed(state):
+            return RedirectResponse("/repos", status_code=303)
+        return overview()
+
+    @app.get("/overview")
     def overview() -> HTMLResponse:
         data = DD.collect_overview(state)
         return render("overview.html", title="Overview",
                       d=data, refresh=120)
+
+    @app.post("/repos")
+    async def change_scope(request: Request):
+        body = (await request.body()).decode("utf-8", "replace")
+        fields = urllib.parse.parse_qs(body, keep_blank_values=True)
+        if not _check_csrf(app, (fields.get("csrf_token") or [""])[0]):
+            return render("error.html", status_code=403, title="Session expired",
+                          message="Reload Repositories and try again.")
+        try:
+            scope.save(state, fields)
+        except (ValueError, TypeError, OSError, KeyError, opcfg.OperatorConfigError) as exc:
+            return render("error.html", status_code=409, title="Changes could not be saved",
+                          message=str(exc))
+        return RedirectResponse("/repos?saved=1", status_code=303)
 
     @app.get("/repos")
     def repos(request: Request) -> HTMLResponse:
@@ -323,7 +332,27 @@ def create_app(state_dir: Path | str) -> FastAPI:
                     k: v for k, v in
                     (repo.get("queue_by_state") or {}).items()
                     if k == filt}
-        return render("repos.html", title="Repositories",
+        groups, scan, issue = [], {}, ""
+        try:
+            settings, _ = opcfg.load(state)
+            target = scope.destination(state)
+            scan = {**scope.read(state / "scan.json", {}), **target}
+            scan["paused"] = settings.pause_reviews
+            if settings.pause_publication or (settings.present and settings.pause_github_comments):
+                scan["comments"] = False
+            if settings.pause_publication or not opcfg.email_sending_allowed(settings):
+                scan["transport"] = "off"
+            groups = scope.groups(state, target=target)
+            if (state / "inventory.error").exists():
+                issue = "GitHub access could not be confirmed. Work is on hold."
+            elif not groups and scope.managed(state):
+                issue = "Waiting for repository access. Check the worker and GitHub installation."
+        except (ValueError, KeyError, TypeError, OSError, opcfg.OperatorConfigError):
+            issue = "Repository access is unconfirmed. Check the worker configuration."
+        return render("repos.html", title="Repositories", groups=groups,
+                      scan=scan, issue=issue, saved=q.get("saved") == "1",
+                      csrf_token=_mint_csrf(app), settings=DD._effective_limits(state),
+                      poll=DD.poll_status(DD.read_poll(state)),
                       d=data, state_filter=filt,
                       states=list(DD.REVIEW_STATES))
 
@@ -418,6 +447,8 @@ def create_app(state_dir: Path | str) -> FastAPI:
                  f"({data.get('config_error')}); fix operator.json "
                  "before saving"], 400)
         patch, form_errors, actor = parse_settings_form(form)
+        if scope.managed(state) and "repos" in patch:
+            return with_errors(["Use Repositories to edit review permissions."], 400)
         if form_errors:
             return with_errors(form_errors, 400)
         try:
@@ -425,7 +456,7 @@ def create_app(state_dir: Path | str) -> FastAPI:
                 from codatiel_i2 import event_pipeline as pipe_mod
                 cfg = pipe_mod.config_from_env()
                 cfg.state_dir = state
-                known = cfg.repos
+                known = None if scope.managed(state) else cfg.repos
             except Exception:
                 known = None
             opcfg.save(state, patch, actor=actor, known_repos=known)

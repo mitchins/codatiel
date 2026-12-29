@@ -265,11 +265,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "deliver-shadow":
         payload = cmd_deliver_shadow(args)
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-        receipt = payload.get("transport_receipt") or {}
-        delivered = (bool(receipt.get("parsed"))
-                     and not receipt.get("failed")
-                     and int(receipt.get("succeeded") or 0) == len(payload.get("to") or []))
-        return 0 if delivered else 1
+        from codatiel_i2.service import _receipt_delivered
+        delivered = _receipt_delivered(payload.get("transport_receipt"), len(payload.get("to") or []))
+        return 0 if delivered or payload.get("preview") else 1
     if args.cmd == "watcher":
         payload = cmd_watcher(args)
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
@@ -282,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         return 0 if payload.get("status") in ("ok", "completed",
                                               "skipped", "queued",
-                                              "needs_attention", "failed") else 1
+                                              "needs_attention", "posted", "complete") else 1
     if args.cmd == "semdup":
         from codatiel_i2.semdup_dev import cli_ops as semdup_ops
         if args.op == "config-check":
@@ -336,7 +334,7 @@ def watcher_config_from_env(args: Any) -> Any:
     cap = float(args.spend_cap) if args.spend_cap is not None and args.spend_cap >= 0 \
         else float(os.environ.get("CODATIEL_WATCH_SPEND_CAP", "5.0"))
     daily = float(os.environ.get("CODATIEL_WATCH_DAILY_CAP", "2.0"))
-    seed = float(os.environ.get("CODATIEL_WATCH_SEED_SPENT", "0.4226"))
+    seed = float(os.environ.get("CODATIEL_WATCH_SEED_SPENT", "0"))
     cfg = mgr_mod.ManagerConfig(
         repos=repos, exclude=exclude,
         runs_root=Path(runs_root), work_root=Path(work_root),
@@ -360,6 +358,9 @@ def cmd_watcher(args: Any) -> dict:
 
     op = args.op
     cfg, state_path, interval = watcher_config_from_env(args)
+    if os.getenv("CODATIEL_MANAGED") == "1" and op != "status":
+        return {"status": "failed", "stage": "config",
+                "error": "Managed installations use the event worker only."}
     if op == "activate":
         try:
             store = store_mod.Store(
@@ -947,6 +948,10 @@ def cmd_review(args) -> dict:
     backends through providers (credentials required). Anything else fails
     loudly: no static fallback.
     """
+    import os
+    if os.getenv("CODATIEL_MANAGED") == "1":
+        return {"status": "failed", "stage": "config",
+                "error": "Use events review with a monitored repository and verified PR head."}
     from codatiel_i2 import providers as providers_mod
     from codatiel_i2 import service as service_mod
 
@@ -1033,6 +1038,7 @@ def cmd_deliver_shadow(args) -> dict:
             return {"accepted_by_transport": True, "parsed": True,
                     "fixture": True, "succeeded": len(to_addrs),
                     "failed": 0, "email_id": "fixture-no-send"}
+        transport.preview = True
     elif args.transport != "smtp2go":
         return {"status": "failed", "stage": "delivery",
                 "error": f"unknown transport {args.transport!r}: "
@@ -1117,9 +1123,7 @@ def cmd_events(args) -> dict:
         cfg = pipe_mod.config_from_env()
     except store_mod.StoreError as exc:
         return {"status": "failed", "stage": "config", "error": str(exc)}
-    # PROD-01 Track B: layer operator.json over env config when present
-    # (absent file = env behaviour unchanged). An invalid file refuses
-    # loudly before any store or inference work.
+    # Apply explicit repository consent and spending controls before work.
     from codatiel_i2 import operator_config as opcfg_mod
     try:
         cfg = opcfg_mod.apply_to_event_config(cfg)
@@ -1133,6 +1137,15 @@ def cmd_events(args) -> dict:
         return {"status": "failed", "stage": "store", "error": str(exc)}
     try:
         op = args.op
+        if (op in ("review", "ingest", "github-publish", "resume-semdup")
+                and os.getenv("CODATIEL_MANAGED") == "1" and not os.getenv("GH_TOKEN")
+                and os.getenv("GITHUB_APP_ID") and os.getenv("GITHUB_INSTALLATION_ID")):
+            from codatiel_i2.github.app_auth import AppAuth
+            try:
+                os.environ["GH_TOKEN"] = AppAuth.from_env().token()
+            except Exception:
+                return {"status": "failed", "stage": "config",
+                        "error": "Check the GitHub App installation and private key."}
         if op == "enable":
             try:
                 return {"status": "ok",
@@ -1176,17 +1189,26 @@ def cmd_events(args) -> dict:
                 return {"status": "failed", "stage": "review",
                         "error": "review needs --pr, --head and a "
                                  "single configured repository"}
-            if len(cfg.repos) != 1:
+            if not args.repo and len(cfg.repos) != 1:
                 return {"status": "failed", "stage": "review",
-                        "error": "review needs exactly one configured "
-                                 "repository"}
+                        "error": "Choose a monitored repository with --repo"}
             try:
                 number = int(args.pr)
             except (TypeError, ValueError):
                 return {"status": "failed", "stage": "review",
                         "error": "--pr must be numeric"}
-            repo = cfg.repos[0]
+            repo = (args.repo or cfg.repos[0]).strip()
+            from codatiel_i2 import scope
+            if repo not in cfg.repos or not scope.permits(cfg.state_dir, repo):
+                return {"status": "failed", "stage": "review", "error": "Review permission denied"}
             cp = store.checkpoint_get(repo, number)
+            if cp is None and scope.managed(cfg.state_dir):
+                # A first-head budget refusal may precede checkpoint creation.
+                seen = store.cx.execute(
+                    "SELECT 1 FROM deliveries WHERE repo=? AND pr=? AND head_sha=? LIMIT 1",
+                    (repo, number, args.head.strip().lower())).fetchone()
+                if seen:
+                    cp = {"status": "deferred"}
             if cp is None:
                 return {"status": "failed", "stage": "review",
                         "error": f"unknown PR {repo}#{number}; ingest an "
@@ -1204,7 +1226,22 @@ def cmd_events(args) -> dict:
                 head = args.head.strip().lower()
                 base = (args.base or "").strip().lower() or None
                 from codatiel_i2 import event_pipeline as _pm
-                live_head = _pm.get_live_head(repo, number)
+                target_base = None
+                if os.getenv("CODATIEL_MANAGED") == "1":
+                    from codatiel_i2.github.comments import get_pr_live
+                    try:
+                        live = get_pr_live(repo, number)
+                    except RuntimeError:
+                        live = {}
+                    if (live.get("state") != "open" or live.get("draft") or live.get("merged")
+                            or not scope.matches_repo(cfg.state_dir, repo, live.get("repo_id"))
+                            or live.get("head_sha") != head or not live.get("base_sha")):
+                        return {"status": "failed", "stage": "review",
+                                "error": "Cannot confirm an open, ready PR at this commit."}
+                    live_head = head
+                    target_base = live["base_sha"]
+                else:
+                    live_head = _pm.get_live_head(repo, number)
                 head_norm = head.strip()
                 live_norm = (live_head or "").strip()
                 if not re.fullmatch(r"[0-9a-fA-F]{40}", head_norm or ""):
@@ -1230,7 +1267,12 @@ def cmd_events(args) -> dict:
                             "error": err}
                 anchor = (cp.get("last_reviewed_head")
                           or cp.get("baseline_head") or "")
-                use_base = base or anchor or head
+                if target_base and (anchor == head or base == target_base):
+                    anchor = ""
+                use_base = base or anchor or target_base or head
+                if target_base and use_base not in (anchor, target_base):
+                    return {"status": "failed", "stage": "review",
+                            "error": "Base must be the live PR base or previous review anchor."}
                 info, cerr = access.compare(use_base, head,
                                             file_limit=cfg.compare_file_limit)
                 if info is None:
@@ -1271,6 +1313,8 @@ def cmd_events(args) -> dict:
                                 f"(ledger ${_spent['codatiel_ledger_usd']:.4f} "
                                 f"on {_today}); re-drive refused"),
                         }
+                if not scope.permits(cfg.state_dir, repo):
+                    return {"status": "failed", "stage": "review", "error": "Review permission changed"}
                 claim = store.claim_for_review(repo, number, base=use_base,
                                                head=head, now=cfg.clock())
                 if claim != "claimed":
@@ -1305,12 +1349,8 @@ def cmd_events(args) -> dict:
                 # overwrites the checkpoint.
                 _live_after = (_pm.get_live_head(repo, number) or "").strip()
                 _head_norm = (head or "").strip()
-                _live_ok = (not _live_after
-                            or _live_after.lower() == _head_norm.lower()
-                            or _live_after.lower().startswith(
-                                _head_norm.lower())
-                            or _head_norm.lower().startswith(
-                                _live_after.lower()))
+                _live_ok = (_live_after.lower() == _head_norm.lower()
+                            or (not _live_after and not target_base))
                 _cp_now = store.checkpoint_get(repo, number)
                 # Ownership means the exact pinned claim: same head and
                 # base are not enough — a recovery + reclaim may hold
@@ -1359,8 +1399,18 @@ def cmd_events(args) -> dict:
                                       f"{'claim lost' if not _owned_now else 'released'}); "
                                       f"spend kept, checkpoint unchanged",
                             "cost_usd": cost, **extra}
+                if result["status"] not in ("complete", "inconclusive"):
+                    store.release_claim(repo, number, "Explicit review failed",
+                                        base=use_base, head=head, claim_run=_claimed_run,
+                                        prior_status=cp["status"])
+                    store.review_record(repo=repo, pr=number, kind="explicit",
+                        base_sha=use_base, head_sha=head, diff_sha=info["diff_sha"],
+                        files=info["files"], pipeline=cfg.pipeline, status="failed",
+                        terra_findings=0, luna_added=0, cost_usd=cost,
+                        cost_unknown=unknown, run_dir=result.get("run_dir") or "")
+                    return {"status": "failed", "decision": "failed", "stage": "review"}
                 _sealed = store.complete_review(
-                    repo, number, base=use_base, head=head,
+                    repo, number, base=target_base or use_base, head=head,
                     diff_sha=info["diff_sha"], files=info["files"],
                     terra_findings=int(result.get("terra_findings") or 0),
                     luna_added=int(result.get("added") or 0),
@@ -1420,6 +1470,9 @@ def cmd_events(args) -> dict:
                 return {"status": "failed", "stage": "review",
                         "error": str(exc)}
         if op == "resume-semdup":
+            from codatiel_i2 import scope
+            if args.repo not in cfg.repos or not scope.permits(cfg.state_dir, args.repo):
+                return {"status": "failed", "stage": "resume-semdup", "error": "Review permission denied"}
             # Operator-approved continuation: rerun ONLY the semdup
             # stage for a pinned delta at a higher ceiling. Completed
             # verdicts resume from persisted continuation ($0); no
@@ -1607,6 +1660,7 @@ def cmd_events(args) -> dict:
                     return {"accepted_by_transport": True, "parsed": True,
                             "fixture": True, "succeeded": len(to_addrs),
                             "failed": 0, "email_id": "fixture-no-send"}
+                transport.preview = True
             elif transport_kind == "smtp2go":
                 # transport=None selects the service default: real SMTP2GO
                 # delivery to the configured TEST/DEV destination only.

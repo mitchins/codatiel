@@ -100,6 +100,8 @@ def _armed_review(store, run_dir: Path, *, now=1000.0):
 
 @pytest.fixture
 def store(tmp_path: Path):
+    from tests.scope_helpers import grant
+    grant(tmp_path)
     st = S.Store(tmp_path / "events.sqlite")
     yield st
     st.close()

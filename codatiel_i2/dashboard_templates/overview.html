@@ -4,6 +4,7 @@
 {% endmacro %}
 {% block body %}
 {% if d.get("reason") %}<p class="warn">{{ d["reason"] }}</p>{% endif %}
+{% include "queue.html" %}
 <h2>Poller status</h2>
 {% if d.get("config_error") %}<p class="err">Operator configuration invalid: {{ d["config_error"] }} — settings updates are disabled until the file is fixed. Diagnostics below are unaffected.</p>{% endif %}
 {% set p = d.get("poller", {}) %}
@@ -25,13 +26,13 @@
 {% set ledger = d.get("ledger") or {} %}
 {% set rem = d.get("budget_remaining") or {} %}
 {% if eff.get("available") %}
-{{ kv([("Monthly cap (effective)", eff.get("monthly_effective_usd")),
+{{ kv([("Cumulative cap (effective)", eff.get("monthly_effective_usd")),
 ("Daily budget (effective)", eff.get("daily_effective_usd")),
 ("Per-PR breaker (effective)", eff.get("per_pr_effective_usd")),
 ("Ledger settled USD", ledger.get("settled_usd") if ledger.get("settled_usd") is not none else "Unavailable"),
 ("Ledger reserved USD", ledger.get("reserved_usd") if ledger.get("reserved_usd") is not none else "Unavailable"),
 ("Unknown-cost holds", ledger.get("unknown_holds") if ledger.get("unknown_holds") is not none else "Unavailable"),
-("Monthly remaining USD", rem.get("monthly_remaining_usd") if rem.get("monthly_remaining_usd") is not none else "Unavailable"),
+("Cumulative remaining USD", rem.get("monthly_remaining_usd") if rem.get("monthly_remaining_usd") is not none else "Unavailable"),
 ("Daily remaining USD (" + (rem.get("daily_day") or "?") + ")", rem.get("daily_remaining_usd") if rem.get("daily_remaining_usd") is not none else "Unavailable")]) }}
 {% if ledger.get("reason") %}<p class="warn">{{ ledger.get("reason") }}</p>{% endif %}
 {% if rem.get("monthly_note") %}<p class="note">{{ rem.get("monthly_note") }}</p>{% endif %}
@@ -46,19 +47,10 @@
 <p>Upstream OpenAI project limit (operator-entered, DISPLAY ONLY — never fetched, never enforced):
 <strong>{{ (d.get("settings") or {}).get("openai_project_limit_usd") }}</strong> USD —
 <a href="{{ (d.get("settings") or {}).get("openai_billing_url") }}">billing/limits</a></p>
-<h2>Review queue</h2>
+<h2>Review history</h2>
 {% set rev = d.get("reviews", {}) %}
 {{ kv([("PRs reviewed", rev.get("prs_reviewed")), ("Reviews completed", rev.get("completed")),
-("Reviews failed", rev.get("failed"))]) }}
-{% for label, items in [("Budget blocked", d.get("budget_blocked") or []), ("Stale / superseded", d.get("stale") or []), ("Failed / needs attention", d.get("failed") or [])] %}
-<h3>{{ label }} ({{ items | length }})</h3>
-{% if items %}
-<table><tr><th>PR</th><th>Decision</th><th>Reason</th></tr>
-{% for x in items %}<tr><td><a href="{{ x["github_url"] }}">{{ x["repo"] }}#{{ x["pr"] }}</a></td>
-<td><span class="chip {{ "budget_blocked" if label.startswith("Budget") else ("stale_superseded" if label.startswith("Stale") else "failed") }}">{{ x["decision"] }}</span></td>
-<td>{{ (x["reason"] or "")[:160] }}</td></tr>{% endfor %}</table>
-{% else %}<p class="note">None.</p>{% endif %}
-{% endfor %}
+("Inconclusive", rev.get("inconclusive")), ("Reviews failed", rev.get("failed"))]) }}
 <h2>Recent activity</h2>
 {% set recent = d.get("recent") or {} %}
 {% if recent.get("reviews") %}
