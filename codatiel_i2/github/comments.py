@@ -236,7 +236,7 @@ def list_issue_comments(repo: str, pr: int,
 
 # -- review loading ---------------------------------------------------------
 
-def _load_model(run_dir: Path) -> tuple[dict, dict, dict, dict]:
+def _load_model(run_dir: Path, *, exclude_reuse=frozenset()) -> tuple[dict, dict, dict, dict]:
     """Bound model + raw review pieces. Raises RuntimeError on refusal."""
     from codatiel_i2 import digest_model as dm_mod
     from codatiel_i2 import review_identity as ri_mod
@@ -253,7 +253,7 @@ def _load_model(run_dir: Path) -> tuple[dict, dict, dict, dict]:
             encoding="utf-8"))
     except Exception as exc:
         raise RuntimeError(f"run artifacts unreadable: {exc}")
-    model = dm_mod.build_review_model(run_dir)
+    model = dm_mod.build_review_model(run_dir, exclude_reuse=exclude_reuse)
     return model, ident, run, shadow
 
 
@@ -307,7 +307,7 @@ def post_review_comment(*, run_dir: Path | str, store: Any,
                            gh: Callable | None = None,
                            now: float | None = None,
                            superseded_by: int | None = None,
-                           ) -> dict:
+                           exclude_reuse=frozenset()) -> dict:
     """Publish one consolidated comment for a qualifying review.
 
     ``gh`` is the injectable transport: ``gh(path)`` for GETs and
@@ -328,7 +328,7 @@ def post_review_comment(*, run_dir: Path | str, store: Any,
                 "GitHub comments not armed (no arming watermark); "
                 "historical backlog never auto-publishes"}
     try:
-        model, ident, run, shadow = _load_model(run_dir)
+        model, ident, run, shadow = _load_model(run_dir, exclude_reuse=exclude_reuse)
     except RuntimeError as exc:
         return {"outcome": "refused", "reason": str(exc)[:300]}
     repo = str(ident["repo_slug"])

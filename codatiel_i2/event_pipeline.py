@@ -1736,30 +1736,18 @@ def _publish_sealed(cfg, store, ev, work, done, access, model_factory, transport
         _orig_semdup = {}
     _orig_published = list(_orig_semdup.get("published") or [])
 
-    # Filter for email channel before notify
-    _email_to_deliver = _orig_published
-    _email_already = []
-    if _orig_published and not scope.managed(cfg.state_dir):
-        try:
-            _email_to_deliver, _email_already = _filter_already_delivered(store, ev["repo"], pr, _orig_published, "email")
-            if len(_email_to_deliver) != len(_orig_published):
-                # Temporarily write filtered published for email digest
-                _tmp = dict(_orig_semdup)
-                _tmp["published"] = _email_to_deliver
-                # Keep suppressed as is, but add already-delivered to suppressed for audit
-                _tmp["suppressed"] = list(_orig_semdup.get("suppressed") or [])
-                for r in _email_already:
-                    _tmp["suppressed"].append({**r, "reason": "already_delivered_email", "detail": "finding already delivered via email on this PR"})
-                _safe = _safe_run_dir(run_dir, cfg.state_dir)
-                if _safe is not None:
-                    (_safe / "semdup.json").write_text(json.dumps(_tmp, indent=1), encoding="utf-8")
-        except Exception:
-            pass
+    # Filter only in memory. A crash must never leave a channel-specific
+    # rendering in the source artifacts used to rebuild the other channel.
+    _email_to_deliver, _email_already = _orig_published, []
+    if not scope.managed(cfg.state_dir):
+        _email_to_deliver, _email_already = _filter_already_delivered(
+            store, ev["repo"], pr, _orig_published, "email")
     if (scope.managed(cfg.state_dir) or transport is None) and not scope.permits(
             cfg.state_dir, ev["repo"], "email", recipients=cfg.notify_to, sender=cfg.notify_sender):
         notified, notify_detail = False, "Email off for this repository or destination"
     else:
         notified, notify_detail = _notify(cfg, run_dir or "", result["status"], transport,
+                            exclude_reuse={_finding_hash_from_row(r) for r in _email_already},
                             context=(f"{cfg.env}:{ev['repo']}#{pr}"
                                      if cfg.env == "dev" else None))
     # Record email deliveries for actually delivered findings
@@ -1773,31 +1761,8 @@ def _publish_sealed(cfg, store, ev, work, done, access, model_factory, transport
             _record_finding_deliveries(store, ev["repo"], pr, _email_to_deliver, "email", to_sha, _run_id, "posted")
         except Exception:
             pass
-    # Restore original for GitHub filtering (email and github must not be conflated)
-    try:
-        if run_dir and _orig_semdup and _email_already:
-            _safe2 = _safe_run_dir(run_dir, cfg.state_dir)
-            if _safe2 is not None:
-                (_safe2 / "semdup.json").write_text(json.dumps(_orig_semdup, indent=1), encoding="utf-8")
-    except Exception:
-        pass
-    # Filter for GitHub channel before publish
-    _github_to_deliver = _orig_published
-    _github_already = []
-    if _orig_published:
-        try:
-            _github_to_deliver, _github_already = _filter_already_delivered(store, ev["repo"], pr, _orig_published, "github")
-            if len(_github_to_deliver) != len(_orig_published):
-                _tmp2 = dict(_orig_semdup)
-                _tmp2["published"] = _github_to_deliver
-                _tmp2["suppressed"] = list(_orig_semdup.get("suppressed") or [])
-                for r in _github_already:
-                    _tmp2["suppressed"].append({**r, "reason": "already_delivered_github", "detail": "finding already delivered via GitHub on this PR"})
-                _safe3 = _safe_run_dir(run_dir, cfg.state_dir)
-                if _safe3 is not None:
-                    (_safe3 / "semdup.json").write_text(json.dumps(_tmp2, indent=1), encoding="utf-8")
-        except Exception:
-            pass
+    _github_to_deliver, _github_already = _filter_already_delivered(
+        store, ev["repo"], pr, _orig_published, "github")
     semdup_bits = ""
     if result.get("semdup_status", "off") != "off":
         # Report actually delivered count, not just approved
@@ -1809,7 +1774,7 @@ def _publish_sealed(cfg, store, ev, work, done, access, model_factory, transport
     # HOLD (CODATIEL_GITHUB_COMMENTS=off) makes this a no-op.
     publish_bits = _maybe_publish_comment(
         cfg=cfg, store=store, run_dir=run_dir or "",
-        now=now)
+        exclude_reuse={_finding_hash_from_row(r) for r in _github_already}, now=now)
     # Record GitHub deliveries only on structured posted outcome (not substring).
     # _github_delivery_posted checks publications.outcome == "posted"; a
     # failure message mentioning "posted" never counts.
@@ -1828,14 +1793,6 @@ def _publish_sealed(cfg, store, ev, work, done, access, model_factory, transport
             _record_finding_deliveries(store, ev["repo"], pr, _github_to_deliver, "github", to_sha, _run_id2, "posted")
         except Exception:
             pass
-    # Restore original semdup.json for provenance (keep approved list intact)
-    try:
-        if run_dir and _orig_semdup:
-            _safe4 = _safe_run_dir(run_dir, cfg.state_dir)
-            if _safe4 is not None:
-                (_safe4 / "semdup.json").write_text(json.dumps(_orig_semdup, indent=1), encoding="utf-8")
-    except Exception:
-        pass
     prov = _provenance_detail(
         repo=ev["repo"], pr=pr, base=from_sha, head=to_sha,
         result=result, kind=kind, info=info, superseded=False)
@@ -1914,7 +1871,8 @@ def _drain_queued(*, cfg, store, ev, pr, to_sha, queued, final,
 
 
 def _maybe_publish_comment(*, cfg: EventConfig, store: store_mod.Store,
-                           run_dir: str, now: float | None = None) -> str:
+                           run_dir: str, now: float | None = None,
+                           exclude_reuse=frozenset()) -> str:
     """Best-effort GitHub comment post. Returns reason bits, never
     raises, never affects the email outcome recorded by the caller.
     """
@@ -1925,7 +1883,7 @@ def _maybe_publish_comment(*, cfg: EventConfig, store: store_mod.Store,
         return "; github-comment refused (no run dir)"
     try:
         pub = comments_mod.post_review_comment(
-            run_dir=run_dir, store=store, now=now)
+            run_dir=run_dir, store=store, now=now, exclude_reuse=exclude_reuse)
     except Exception as exc:  # noqa: BLE001 - publish never blocks email
         return (f"; github-comment error "
                 f"({type(exc).__name__}: {exc}"[:160] + ")")
@@ -2245,7 +2203,7 @@ def _remember_queued(store: store_mod.Store, ev: dict, cp: dict | None,
 
 
 def _notify(cfg: EventConfig, run_dir: str, status: str,
-            transport: Any, context: str | None = None
+            transport: Any, context: str | None = None, *, exclude_reuse=frozenset()
             ) -> tuple[bool, str]:
     """Private digest to the configured env destination ONLY.
 
@@ -2262,7 +2220,7 @@ def _notify(cfg: EventConfig, run_dir: str, status: str,
         from codatiel_i2 import service as service_mod
         receipt = service_mod.deliver_shadow(
             run_dir, to=list(cfg.notify_to), sender=cfg.notify_sender,
-            transport=transport, context=context)
+            transport=transport, context=context, exclude_reuse=exclude_reuse)
         if service_mod._receipt_delivered(receipt.get("transport_receipt"), len(cfg.notify_to)):
             return True, "accepted by transport"
         return False, "preview only" if receipt.get("preview") else "email acceptance unconfirmed"

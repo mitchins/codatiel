@@ -1612,7 +1612,7 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
                    subject: str | None = None,
                    text_body: str | None = None,
                    context: str | None = None,
-                   force: bool = False) -> dict[str, Any]:
+                   force: bool = False, exclude_reuse=frozenset()) -> dict[str, Any]:
     """Deliver the shadow digest for a completed run. No PR comments ever:
     the only outbound channel is the digest transport (SMTP2GO in ops,
     fixture transport in tests/gates).
@@ -1664,7 +1664,7 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
             raise
     if text_body is None:
         from codatiel_i2 import digest_model as _DM
-        _model = _DM.build_review_model(run_dir, context=context)
+        _model = _DM.build_review_model(run_dir, context=context, exclude_reuse=exclude_reuse)
         text = _DM.render_text(_model)
         html_body: str | None = _DM.render_html(_model)
     else:

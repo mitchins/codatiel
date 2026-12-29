@@ -412,6 +412,11 @@ class PackagedWorker(unittest.TestCase):
                 (run / "semdup.json").write_text(json.dumps({"status": "ok", "published": rows}))
                 self.assertIn("transport_receipt", cli.cmd_deliver_shadow(args))
         self.assertEqual(len(sent), 4)
+        before = (run / "semdup.json").read_bytes()
+        model, *_ = comments._load_model(run, exclude_reuse={pipeline._finding_hash_from_row(first)})
+        self.assertEqual(model["n_reuse"], 1)
+        self.assertEqual(model["semdup"]["published"][0]["comment"], "Second finding")
+        self.assertEqual((run / "semdup.json").read_bytes(), before)
 
     def test_scripted_sdk_tool_loop_and_partial_mail_across_runs(self):
         self.select(email=["42"])
