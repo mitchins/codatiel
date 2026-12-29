@@ -1730,9 +1730,18 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
     try:
         if transport is None:
             from codatiel_i2 import mail_delivery
+            def save_variant(address, body, html):
+                variant = {"body": body, "html_body": html,
+                           "body_sha256": _hashlib.sha256(body.encode()).hexdigest(),
+                           "html_sha256": _hashlib.sha256(html.encode()).hexdigest() if html else None}
+                record.setdefault("recipient_bodies", {})[address] = variant
+                write_json(run_dir / "delivery.json", record)
+                _record_delivery_history(run_dir, {"outcome": "prepared", "recipient": address,
+                                                   "subject": subj, **variant})
+
             receipts = mail_delivery.deliver(
                 state, run_dir, _ident, record, send, _receipt_delivered, context,
-                _model if text_body is None else None, existing)
+                _model if text_body is None else None, None if force else existing, save_variant)
             if all(r.get("previously_accepted") for r in receipts):
                 record["delivery"] = "already-delivered"
             accepted = sum(_receipt_delivered(r) for r in receipts)

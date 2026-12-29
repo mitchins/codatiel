@@ -416,8 +416,10 @@ def _current_revision(cx, row):
     cp = last("SELECT * FROM checkpoints WHERE repo=? AND pr=?")
     attempt = last("SELECT kind, status, base_sha, head_sha FROM reviews WHERE repo=? AND pr=? "
                    "ORDER BY finished_ts DESC, id DESC LIMIT 1")
-    good = last("SELECT head_sha FROM reviews WHERE repo=? AND pr=? AND status='complete' "
-                "ORDER BY finished_ts DESC, id DESC LIMIT 1").get("head_sha")
+    completed = last("SELECT kind, base_sha, head_sha FROM reviews "
+                     "WHERE repo=? AND pr=? AND status='complete' "
+                     "ORDER BY finished_ts DESC, id DESC LIMIT 1")
+    good = completed.get("head_sha")
     event = last("SELECT decision, detail, reason FROM deliveries WHERE repo=? AND pr=? AND head_sha=? "
                  "ORDER BY received_ts DESC, rowid DESC LIMIT 1", (repo, pr, head))
     decision = event.get("decision", "")
@@ -434,8 +436,8 @@ def _current_revision(cx, row):
         status, reason = "inconclusive", "Review could not reach a conclusion"
     elif matched and good == head:
         status, reason = "reviewed", "Review complete"
-        if attempt.get("kind") == "incremental":
-            reason = f'Incremental review from {attempt["base_sha"][:12]} to {head[:12]}'
+        if completed.get("kind") == "incremental":
+            reason = f'Incremental review from {completed["base_sha"][:12]} to {head[:12]}'
     elif row["draft"]:
         status, reason = "deferred", "Waiting for ready"
     elif ((cp.get("status") == "grandfathered" and cp.get("baseline_head") == head)

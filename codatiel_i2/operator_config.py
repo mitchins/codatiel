@@ -692,7 +692,8 @@ def ingest_gate(cfg: Any, store: Any, ev: dict[str, Any],
                           "operator allowlist; refusing (no inference, "
                           "no spend)"}
     if (scope.managed(cfg.state_dir) and ev.get("pr_number") and ev.get("head_sha")
-            and store.pending_verification(repo, ev["pr_number"], ev["head_sha"])):
+            and (store.pending_verification(repo, ev["pr_number"], ev["head_sha"])
+                 or store.pending_publication(repo, ev["pr_number"], ev["head_sha"]))):
         return None
     daily_cap = getattr(cfg, "daily_cap_usd", None)
     if daily_cap is not None:

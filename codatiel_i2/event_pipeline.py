@@ -1272,6 +1272,9 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
         ev = dict(ev, _grant=expected)
         if not scope.permits(cfg.state_dir, ev["repo"]):
             raise store_mod.StoreError("Review permission revoked or paused")
+        sealed = store.pending_publication(ev["repo"], ev.get("pr_number"), ev.get("head_sha"))
+        if sealed:
+            return _restore_publication(cfg, store, ev, sealed, model_factory, transport, now, ack_gh)
         pending = store.pending_verification(ev["repo"], ev.get("pr_number"), ev.get("head_sha"))
         if pending:
             return _restore_verified(cfg, store, ev, pending, expected, model_factory, transport, now, ack_gh)
@@ -1362,7 +1365,7 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
     # ceiling, claim atomically, run, seal.
     assert ev.get("pr_number"), "review requires a PR number"
     pr = int(ev["pr_number"])
-    if (managed and (cp or {}).get("status") == "inconclusive"
+    if ((cp or {}).get("status") == "inconclusive"
             and not _head_unreviewed(store, ev, ev["head_sha"])):
         return _finalize_delivery(store, ev, "skipped:unchanged",
                                   "Attempt recorded. Explicit retry required.", 0.0, now=now)
@@ -1630,8 +1633,7 @@ def _restore_verified(cfg, store, ev, prior, expected, model_factory, transport,
         return store.delivery_get(prior["delivery_id"])
     manual = prior["event_type"] == "explicit_review"
     if (cp.get("status") == "in_progress"
-            or (not manual and (cp.get("status") == "interrupted"
-                                or not _head_unreviewed(store, ev, head)))):
+            or (not manual and not _head_unreviewed(store, ev, head))):
         return prior
     access, _ = resolve_access(cfg, repo)
     if access is None or store.claim_for_review(repo, pr, base=pending["base"], head=head,
@@ -1651,31 +1653,78 @@ def _seal_verified(cfg, store, ev, pr, from_sha, to_sha, kind, info, result, tok
     from codatiel_i2 import scope
     cost = result.get("cost_usd")
     unknown = bool(result.get("cost_unknown")) or cost is None
-    done = store.complete_review(
-        ev["repo"], pr, base=(ev.get("base_sha") or from_sha),
-        head=to_sha, diff_sha=info["diff_sha"], files=info["files"],
-        terra_findings=int(result.get("terra_findings") or 0),
-        luna_added=int(result.get("added") or 0), cost_usd=cost,
-        cost_unknown=bool(unknown), run_dir=result.get("run_dir") or "",
-        result=result["status"], now=now, claim_base=from_sha,
-        claim_head=to_sha, claim_run=token)
+    history_only = bool(ev.get("_history_only") or (ev.get("_grant")
+                        and scope.grant(cfg.state_dir, ev["repo"]) != ev["_grant"]))
+    work = {"target": ev.get("base_sha"), "grant": ev.get("_grant"), "kind": kind,
+            "base": from_sha, "result": result, "info": {k: info[k] for k in ("files", "diff_sha")}}
+    # Preserve the result across a crash before commit, even on the first
+    # attempt. Recovery of this exact range never invokes the model.
+    if ev.get("_grant") and "_paid_at" not in ev:
+        cp = store.checkpoint_get(ev["repo"], pr)
+        paid = dict(work, anchor=cp["last_reviewed_head"] or "", paid_at=cfg.clock())
+        store.delivery_update_decision(ev["delivery_id"], "skipped:verification_pending",
+                                       "Paid review awaiting commit", cost, detail={"pending": paid})
+    with store.atomic():
+        done = store.complete_review(
+            ev["repo"], pr, base=(ev.get("base_sha") or from_sha),
+            head=to_sha, diff_sha=info["diff_sha"], files=info["files"],
+            terra_findings=int(result.get("terra_findings") or 0),
+            luna_added=int(result.get("added") or 0), cost_usd=cost,
+            cost_unknown=bool(unknown), run_dir=result.get("run_dir") or "",
+            result=result["status"], now=now, claim_base=from_sha,
+            claim_head=to_sha, claim_run=token)
+        if done["sealed"]:
+            store.review_record(
+                repo=ev["repo"], pr=pr, kind=kind, base_sha=from_sha,
+                head_sha=to_sha, diff_sha=info["diff_sha"], files=info["files"],
+                pipeline=cfg.pipeline, status=result["status"],
+                terra_findings=int(result.get("terra_findings") or 0),
+                luna_added=int(result.get("added") or 0), cost_usd=cost,
+                cost_unknown=unknown, run_dir=result.get("run_dir") or "", now=ev.get("_paid_at"))
+            detail = _provenance_detail(repo=ev["repo"], pr=pr, base=from_sha, head=to_sha,
+                                        result=result, kind=kind, info=info, superseded=False)
+            if history_only:
+                detail["history_only"] = True
+            elif ev.get("_grant"):
+                detail["publication_pending"] = work
+            if ev.get("_grant"):
+                store.delivery_update_decision(ev["delivery_id"], "completed",
+                    "Review saved to history" if history_only else "Review saved. Delivery pending.",
+                    cost, now=now, detail=detail)
+                if store.delivery_get(ev["delivery_id"])["decision"] != "completed":
+                    raise store_mod.StoreError("Cannot commit the review without its delivery")
     if not done["sealed"]:
         return _finalize_delivery(store, ev, "skipped:stale_superseded",
                                   "Review claim replaced before sealing", cost, now=now)
-    store.review_record(
-        repo=ev["repo"], pr=pr, kind=kind, base_sha=from_sha,
-        head_sha=to_sha, diff_sha=info["diff_sha"], files=info["files"],
-        pipeline=cfg.pipeline, status=result["status"],
-        terra_findings=int(result.get("terra_findings") or 0),
-        luna_added=int(result.get("added") or 0), cost_usd=cost,
-        cost_unknown=unknown, run_dir=result.get("run_dir") or "", now=ev.get("_paid_at"))
-    if ev.get("_history_only") or (ev.get("_grant") and scope.grant(cfg.state_dir, ev["repo"]) != ev["_grant"]):
-        detail = _provenance_detail(repo=ev["repo"], pr=pr, base=from_sha, head=to_sha,
-                                    result=result, kind=kind, info=info, superseded=False)
-        store.delivery_update_decision(ev["delivery_id"], "completed",
-            "Saved the verified review range to history without publishing", cost,
-            now=now, detail={**detail, "history_only": True})
+    if history_only:
         return store.delivery_get(ev["delivery_id"])
+    return _publish_sealed(cfg, store, ev, work, done, access, model_factory, transport, now, ack_gh)
+
+
+def _restore_publication(cfg, store, ev, sealed, model_factory, transport, now, ack_gh):
+    """A crash after commit can retry delivery, never inference or a second seal."""
+    from codatiel_i2 import scope
+    work = _original_outcome(sealed)[2]["publication_pending"]
+    repo, pr, head = ev["repo"], ev["pr_number"], ev["head_sha"]
+    if not scope.live_pr(cfg.state_dir, repo, pr, head, base=ev.get("base_sha")):
+        return sealed
+    cp = store.checkpoint_get(repo, pr) or {}
+    if (tuple(work["grant"]) != ev["_grant"] or work["target"] != ev.get("base_sha")
+            or cp.get("last_run_dir") != (work["result"].get("run_dir") or "")):
+        store.delivery_update_decision(sealed["delivery_id"], "completed",
+            "Consent or range changed before delivery. Saved to history only.",
+            sealed["cost_usd"], detail={"history_only": True})
+        return store.delivery_get(sealed["delivery_id"])
+    ev = dict(ev, delivery_id=sealed["delivery_id"])
+    # The following scan handles any newer queued revision.
+    return _publish_sealed(cfg, store, ev, work, {}, None, model_factory, transport, now, ack_gh)
+
+
+def _publish_sealed(cfg, store, ev, work, done, access, model_factory, transport, now, ack_gh):
+    from codatiel_i2 import scope
+    pr, from_sha, to_sha = ev["pr_number"], work["base"], ev["head_sha"]
+    result, kind, info = work["result"], work["kind"], work["info"]
+    cost = result.get("cost_usd")
     # COST-01B 1.1: per-finding delivery deduplication (separate channels)
     run_dir = result.get("run_dir") or ""
     # Load original published list for filtering

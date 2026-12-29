@@ -160,6 +160,38 @@ class PackagedWorker(unittest.TestCase):
         self.tick()
         self.assertEqual(self.ranges, [(self.a, self.c, "full")])
 
+    def test_crash_before_history_write_rolls_back_entire_seal(self):
+        with patch.object(event_store.Store, "review_record", side_effect=RuntimeError("power loss")):
+            self.assertEqual(poller.main(), 1)
+        self.assertFalse(self.cp()["last_reviewed_head"])
+        self.assertFalse(self.store.reviews_list())
+        self.assertTrue(self.store.pending_verification(REPO, 7, self.b))
+        self.tick()
+        self.assertEqual(len(self.ranges), 1)
+        self.assertEqual(self.cp()["last_reviewed_head"], self.b)
+        self.assertEqual(len(self.store.reviews_list()), 1)
+        self.assertFalse(self.store.pending_verification(REPO, 7, self.b))
+
+    def test_crash_after_seal_retries_only_delivery(self):
+        self.select(email=["42"])
+        self.after = lambda: setattr(self, "live", None)
+        self.tick()
+        self.live = self.pr
+        with patch.object(pipeline, "_publish_sealed", side_effect=RuntimeError("power loss")):
+            self.assertEqual(poller.main(), 1)
+        self.assertEqual(self.cp()["last_reviewed_head"], self.b)
+        self.assertEqual(len(self.store.reviews_list()), 1)
+        self.assertTrue(self.store.pending_publication(REPO, 7, self.b))
+        self.assertFalse(self.store.pending_verification(REPO, 7, self.b))
+        with patch.object(pipeline, "_notify", return_value=(True, "accepted")) as notify:
+            self.tick()
+            self.tick()
+            notify.assert_called_once()
+        self.assertFalse(self.store.pending_publication(REPO, 7, self.b))
+        self.assertEqual(len(self.store.reviews_list()), 1)
+        self.assertEqual(len(self.ranges), 1)
+        self.assertEqual(self.store.spend_totals()["settled_usd"], 0.1)
+
     def test_verify_after_restart_without_rebilling(self):
         self.after = lambda: setattr(self, "live", None)
         self.tick()
@@ -345,6 +377,41 @@ class PackagedWorker(unittest.TestCase):
             oc._atomic_write(self.state / ".." / "scope.json", b"x")
         with self.assertRaises(ValueError):
             scope.checked_run(self.state, self.state.parent)
+
+    def test_recipient_specific_bytes_are_recorded_before_send(self):
+        import hashlib
+        from codatiel_i2 import review_identity
+        self.select(email=["42"])
+        run = self.state / "digest"
+        run.mkdir()
+        (run / "run.json").write_text(json.dumps({"run_id": "fixture", "repo": "/clones/finch__mobile",
+                                                   "base_sha": self.a, "head_sha": self.b}))
+        (run / "shadow_result.json").write_text(json.dumps({"status": "complete", "advisory": []}))
+        review_identity.bind_run(run, repo_slug=REPO, pr_number=7, base_sha=self.a,
+                                 head_sha=self.b, run_id="fixture", binder="fixture")
+        first = {"revised_comment": "First finding", "target": {"symbol": "first"}}
+        second = {"revised_comment": "Second finding", "target": {"symbol": "second"}}
+        args = cli.build_parser().parse_args(["deliver-shadow", "--run-dir", str(run),
+            "--to", os.environ["CODATIEL_DEV_TO"], "--sender", os.environ["CODATIEL_DEV_SENDER"],
+            "--transport", "smtp2go"])
+        sent = []
+        def submit(to, sender, subject, body, html):
+            sent.append(to[0])
+            if len(sent) == 3:
+                saved = json.loads((run / "delivery.json").read_text())["recipient_bodies"][to[0]]
+                self.assertEqual(saved["body"], body)
+                self.assertEqual(saved["html_sha256"], hashlib.sha256(html.encode()).hexdigest())
+                self.assertNotIn("First finding", body)
+                self.assertIn("Second finding", body)
+            if len(sent) == 4:
+                self.assertIn("First finding", body)
+                self.assertIn("Second finding", body)
+            return {"parsed": True, "succeeded": int(len(sent) != 2), "failed": int(len(sent) == 2)}
+        with patch.object(service, "_smtp2go_send", submit):
+            for rows in ([first], [first, second]):
+                (run / "semdup.json").write_text(json.dumps({"status": "ok", "published": rows}))
+                self.assertIn("transport_receipt", cli.cmd_deliver_shadow(args))
+        self.assertEqual(len(sent), 4)
 
     def test_scripted_sdk_tool_loop_and_partial_mail_across_runs(self):
         self.select(email=["42"])

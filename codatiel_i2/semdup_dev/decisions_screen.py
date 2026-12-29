@@ -157,7 +157,10 @@ def _post_decision(api_key: str, input_text: str,
     t0 = time.monotonic()
     try:
         from codatiel_i2.scope import require_inference
-        require_inference()
+        try:
+            require_inference()
+        except PermissionError:
+            return {"ok": False, "unsent": True, "error": "consent changed"}
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             body = json.load(resp)
         return {"ok": True, "body": body,
@@ -403,14 +406,14 @@ def screen_pairs(pairs: list, *, mode: str, head_rev: str,
                 "screen_deferred": True}
     advanced, screened = [], []
     spend, calls, failures, unknown_spend = 0.0, 0, 0, False
-    stopped_by_budget = False
+    stopped_by_budget = stopped_by_consent = False
     for pair, text, has_evidence in inputs:
         if not has_evidence:
             pair = dict(pair)
             pair["screen_test_involved"] = pair_test_involved(pair)
             advanced.append(pair)  # no evidence to screen on: advance
             continue
-        if stopped_by_budget:
+        if stopped_by_budget or stopped_by_consent:
             pair = dict(pair)
             pair["screen_p_overlap"] = None
             pair["screen_p_unsafe"] = None
@@ -419,6 +422,13 @@ def screen_pairs(pairs: list, *, mode: str, head_rev: str,
             continue
         try:
             res = post(api_key, text)
+            if res.get("unsent"):
+                # No HTTP request, no provider usage. Remaining pairs have
+                # no screen verdict and stay eligible for the guarded stage.
+                advanced.append(dict(pair, screen_p_overlap=None, screen_p_unsafe=None,
+                                     screen_test_involved=pair_test_involved(pair)))
+                stopped_by_consent = True
+                continue
             parsed = parse_answer(res)
         except Exception:
             # The screen itself must never raise: a failed screen call
@@ -524,4 +534,5 @@ def screen_pairs(pairs: list, *, mode: str, head_rev: str,
             "screen_spend_usd": (None if unknown_spend else spend),
             "screen_spend_unknown": unknown_spend,
             "screen_stopped_by_budget": stopped_by_budget,
+            "screen_stopped_by_consent": stopped_by_consent,
             "screen_calls": calls, "screen_failures": failures}

@@ -164,6 +164,8 @@ def tick(state):
             if not store.meta_get("enabled_at"):
                 store.meta_set("enabled_at", stamp)
             active = {r: v["id"] for r, v in current.items()}
+            # Persist identity before any checkpoint can reference this slug.
+            store.meta_set("known_repo_ids", json.dumps({**known, **active}))
             for row in rows:
                 # Never reset the retry limit or repeat paid work on upgrade.
                 # Reuse the beta key only if the full stored identity agrees.
@@ -192,7 +194,6 @@ def tick(state):
                 if (cp and not row["draft"] and cp["status"] == "grandfathered"
                         and cp["baseline_head"] == row["head"]):
                     row["excluded"] = True
-            store.meta_set("known_repo_ids", json.dumps({**known, **active}))
             store.meta_set("pipeline", cfg.pipeline)
             store.meta_set("repos", json.dumps(sorted(active)))
             if comments.is_enabled() and comments.armed_at(store) is None:

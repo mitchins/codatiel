@@ -132,7 +132,7 @@ def _submit(send, address, subject, text, html):
         return {"parsed": False, "error": "Unknown SMTP2GO outcome. Check the provider receipt."}
 
 
-def deliver(state, run, ident, record, send, accepted, context, model, existing):
+def deliver(state, run, ident, record, send, accepted, context, model, existing, save_variant):
     recipients, sender = record["to"], record["sender"]
     prior = _legacy_proofs(existing, record, accepted)
     if not state:
@@ -164,6 +164,7 @@ def deliver(state, run, ident, record, send, accepted, context, model, existing)
             if exclude:
                 filtered = digest_model.build_review_model(run, context, exclude_reuse=exclude)
                 text, html = digest_model.render_text(filtered), digest_model.render_html(filtered)
+                save_variant(address, text, html)
             if address in prior:
                 proof = prior[address]
             else:
