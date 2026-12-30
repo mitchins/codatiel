@@ -159,9 +159,9 @@ class PackagedWorker(unittest.TestCase):
         self.tick()
         self.assertEqual(self.ranges, [(self.a, self.c, "full")])
 
-    def assert_sealed(self, head):
+    def assert_sealed(self, head, count=1):
         self.assertEqual(self.cp()["last_reviewed_head"], head)
-        self.assertEqual([r["head_sha"] for r in self.store.reviews_list()], [head])
+        self.assertEqual([r["head_sha"] for r in self.store.reviews_list()], [head] * count)
         self.assertFalse(self.store.pending_verification(REPO, 7, head))
 
     def test_crash_before_history_write_rolls_back_entire_seal(self):
@@ -174,15 +174,28 @@ class PackagedWorker(unittest.TestCase):
         self.assertEqual(len(self.ranges), 1)
         self.assert_sealed(self.b)
 
-    def test_crash_after_seal_retries_only_delivery(self):
-        self.select(email=["42"])
+    def interrupt_verification(self):
         self.after = lambda: setattr(self, "live", None)
         self.tick()
+        self.assertTrue(self.store.pending_verification(REPO, 7, self.b))
+        self.assertFalse(self.cp()["last_reviewed_head"])
+        self.after = lambda: None
         self.live = self.pr
+
+    def crash_before_publication(self):
+        count = len(self.store.reviews_list())
         with patch.object(pipeline, "_publish_sealed", side_effect=RuntimeError("power loss")):
             self.assertEqual(poller.main(), 1)
-        self.assert_sealed(self.b)
+        if self.result == "complete":
+            self.assert_sealed(self.b, count + 1)
+        else:
+            self.assertEqual(self.cp()["last_result"], self.result)
         self.assertTrue(self.store.pending_publication(REPO, 7, self.b))
+
+    def test_crash_after_seal_retries_only_delivery(self):
+        self.select(email=["42"])
+        self.interrupt_verification()
+        self.crash_before_publication()
         with patch.object(pipeline, "_notify", return_value=(True, "accepted")) as notify:
             self.tick()
             self.tick()
@@ -192,14 +205,55 @@ class PackagedWorker(unittest.TestCase):
         self.assertEqual(len(self.ranges), 1)
         self.assertEqual(self.store.spend_totals()["settled_usd"], 0.1)
 
-    def crash_before_publication(self):
+    def budget_blocked_retarget(self):
         self.select(email=["42"], status=["42"])
-        with patch.object(pipeline, "_publish_sealed", side_effect=RuntimeError("power loss")):
-            self.assertEqual(poller.main(), 1)
-        self.assert_sealed(self.b)
-        self.assertTrue(self.store.pending_publication(REPO, 7, self.b))
+        self.pr["base"]["ref"] = "main"
+        self.crash_before_publication()
+        self.pr["base"].update(sha=self.c, ref="release")
+        self.tick()
+        self.assertEqual(dashboard_data.collect_overview(self.state)["current"][0]["status"], "queued")
+        oc.save(self.state, {"daily_budget_usd": 0.01})
+        self.tick()
+        overview = dashboard_data.collect_overview(self.state)
+        self.assertEqual(overview["current"][0]["status"], "blocked")
+        self.assertEqual([r["pr"] for r in overview["budget_blocked"]], [7])
+
+    def test_retarget_back_to_initial_blocked_base_uses_a_new_delivery(self):
+        self.budget_blocked_retarget()
+        self.pr["base"]["sha"] = self.d
+        oc.save(self.state, {"daily_budget_usd": 10})
+        self.crash_before_publication()
+        self.pr["base"].update(sha=self.c, ref="hotfix")
+        with patch.object(pipeline, "_notify", return_value=(True, "accepted")) as notify:
+            self.tick()
+            notify.assert_not_called()
+            self.tick()
+            self.tick()
+            notify.assert_called_once()
+        self.assertEqual(self.ranges, [(self.a, self.b, "full"), (self.d, self.b, "full"),
+                                      (self.c, self.b, "full")])
+        self.assertEqual(self.cp()["last_reviewed_base"], self.c)
+        self.assertAlmostEqual(self.store.spend_totals()["settled_usd"], 0.3)
+
+    def test_inconclusive_old_base_cannot_hide_replacement_queue_or_budget(self):
+        self.result = "inconclusive"
+        self.budget_blocked_retarget()
+        self.assertEqual(len(self.ranges), 1)
+        oc.save(self.state, {"daily_budget_usd": 10})
+        self.tick()
+        self.assertEqual(dashboard_data.collect_overview(self.state)["current"][0]["status"], "inconclusive")
+
+    def test_inconclusive_incremental_uses_target_not_diff_anchor(self):
+        self.tick()
+        self.pr["head"]["sha"] = self.c
+        self.result = "inconclusive"
+        self.tick()
+        self.tick()
+        self.assertEqual(self.ranges[-1], (self.b, self.c, "incremental"))
+        self.assertEqual(dashboard_data.collect_overview(self.state)["current"][0]["status"], "inconclusive")
 
     def test_retarget_after_seal_rechecks_budget_and_reviews_new_range_once(self):
+        self.select(email=["42"], status=["42"])
         self.pr["base"]["ref"] = "main"
         self.crash_before_publication()
         self.pr["base"].update(sha=self.c, ref="release")
@@ -241,12 +295,11 @@ class PackagedWorker(unittest.TestCase):
         self.assertEqual(dashboard_data.collect_overview(self.state)["current"][0]["status"], "reviewed")
 
     def test_replacement_ack_rechecks_base_on_delivery_recovery_and_replay(self):
+        self.select(email=["42"], status=["42"])
         self.crash_before_publication()
         self.pr["base"]["sha"] = self.c
         self.tick()
-        with patch.object(pipeline, "_publish_sealed", side_effect=RuntimeError("power loss")):
-            self.assertEqual(poller.main(), 1)
-        self.assertTrue(self.store.pending_publication(REPO, 7, self.b))
+        self.crash_before_publication()
         os.environ[comments.SWITCH_ENV] = "on"
         comment = {"id": 1, "body": ack.render_ack(repo=REPO, pr=7, head=self.b, state="in_progress")}
         def advance_after_verification(*args, **kwargs):
@@ -266,6 +319,7 @@ class PackagedWorker(unittest.TestCase):
         self.assertEqual(self.ranges, [(self.a, self.b, "full"), (self.c, self.b, "full")])
 
     def test_retarget_without_branch_metadata_survives_second_crash(self):
+        self.select(email=["42"], status=["42"])
         self.crash_before_publication()
         self.pr["base"]["sha"] = self.c
         self.tick()
@@ -283,11 +337,7 @@ class PackagedWorker(unittest.TestCase):
         self.assertFalse(self.store.pending_work(REPO, 7, self.b))
 
     def test_retarget_during_verification_preserves_paid_range_and_replaces_it(self):
-        self.after = lambda: setattr(self, "live", None)
-        self.tick()
-        self.assertTrue(self.store.pending_verification(REPO, 7, self.b))
-        self.after = lambda: None
-        self.live = self.pr
+        self.interrupt_verification()
         self.pr["base"]["sha"] = self.c
         with patch.object(pipeline, "_notify", return_value=(True, "accepted")) as notify:
             self.tick()
@@ -299,6 +349,15 @@ class PackagedWorker(unittest.TestCase):
         self.assertEqual(self.cp()["last_reviewed_base"], self.c)
 
     def test_same_target_branch_advance_during_recovery_stays_stale(self):
+        self.assert_target_advance_stale()
+
+    def test_inconclusive_on_old_target_is_stale_without_a_replacement(self):
+        self.result = "inconclusive"
+        self.assert_target_advance_stale()
+        self.assertIsNone(dashboard_data.collect_overview(self.state)["current"][0]["last_reviewed_head"])
+
+    def assert_target_advance_stale(self):
+        self.select(email=["42"], status=["42"])
         self.pr["base"]["ref"] = "main"
         self.crash_before_publication()
         self.pr["base"]["sha"] = self.c
@@ -310,13 +369,8 @@ class PackagedWorker(unittest.TestCase):
         self.assertEqual(dashboard_data.collect_overview(self.state)["current"][0]["status"], "stale")
 
     def test_retarget_cannot_carry_consent_across_revocation(self):
-        self.crash_before_publication()
-        self.pr["base"]["sha"] = self.c
         with patch.object(pipeline, "_notify") as notify:
-            self.tick()
-            oc.save(self.state, {"daily_budget_usd": 0.01})
-            self.tick()
-            self.assertEqual(dashboard_data.collect_overview(self.state)["current"][0]["status"], "blocked")
+            self.budget_blocked_retarget()
             self.select(False)
             self.tick()
             oc.save(self.state, {"daily_budget_usd": 10})
@@ -328,11 +382,7 @@ class PackagedWorker(unittest.TestCase):
         self.assertEqual(dashboard_data.collect_overview(self.state)["current"][0]["status"], "stale")
 
     def test_advancing_retarget_does_not_reset_exhausted_budget_retries(self):
-        self.crash_before_publication()
-        self.pr["base"]["sha"] = self.c
-        self.tick()
-        oc.save(self.state, {"daily_budget_usd": 0.01})
-        self.tick()
+        self.budget_blocked_retarget()
         refused, = self.store.cx.execute("SELECT delivery_id FROM deliveries WHERE decision='skipped:ceiling'")
         self.store.delivery_update_detail(refused[0], {"budget_retry_attempts": pipeline.BUDGET_RETRY_MAX_ATTEMPTS})
         self.pr["base"]["sha"] = self.d
@@ -345,12 +395,8 @@ class PackagedWorker(unittest.TestCase):
         self.assertIn("exhausted", current["reason"])
 
     def test_verify_after_restart_without_rebilling(self):
-        self.after = lambda: setattr(self, "live", None)
-        self.tick()
-        self.assertTrue(self.store.pending_verification(REPO, 7, self.b))
-        self.assertFalse(self.cp()["last_reviewed_head"])
+        self.interrupt_verification()
         oc.save(self.state, {"daily_budget_usd": 0.01})
-        self.live = self.pr
         self.tick()
         self.tick()
         self.assertEqual(len(self.ranges), 1)
@@ -483,6 +529,49 @@ class PackagedWorker(unittest.TestCase):
             "--to", os.environ["CODATIEL_DEV_TO"], "--sender", os.environ["CODATIEL_DEV_SENDER"],
             "--transport", "smtp2go"])
         return run, args
+
+    def assert_partial_delivery(self, revoke_on_check):
+        run, args = self.digest()
+        sent = []
+        checks = 0
+        permits = scope.permits
+        proof = {"succeeded": 1, "failed": 0, "parsed": True, "email_id": "first"}
+
+        def submit(to, *args):
+            sent.extend(to)
+            return proof
+
+        def revoke(state, repo, channel="review", **kwargs):
+            nonlocal checks
+            if sent and channel == "email":
+                checks += 1
+                if checks == revoke_on_check:
+                    self.select(False)
+            return permits(state, repo, channel, **kwargs)
+
+        with patch.object(service, "_smtp2go_send", submit):
+            with patch.object(scope, "permits", revoke):
+                self.assertEqual(cli.cmd_deliver_shadow(args)["status"], "failed")
+            self.assertEqual(sent, ["one@example.com"])
+            receipt = json.loads((run / "delivery.json").read_text())["transport_receipt"]
+            self.assertIsNotNone(receipt)
+            from codatiel_i2 import watcher
+            self.assertEqual(watcher.classify_receipt(receipt), "partial")
+            self.assertEqual(receipt["succeeded"], 1)
+            self.assertEqual(receipt["pending"], 1)
+            self.assertEqual(receipt["per_recipient"], [proof])
+            self.assertFalse(service._receipt_delivered(receipt, 2))
+            history = [json.loads(line) for line in (run / "delivery-history.jsonl").read_text().splitlines()]
+            self.assertEqual([h.get("recipient") for h in history if h.get("receipt") == proof], sent)
+            self.select(email=["42"])
+            self.assertEqual(cli.cmd_deliver_shadow(args)["transport_receipt"]["succeeded"], 2)
+            self.assertEqual(sent, ["one@example.com", "two@example.com"])
+
+    def test_acceptance_survives_revocation_before_next_recipient(self):
+        self.assert_partial_delivery(1)
+
+    def test_acceptance_survives_revocation_during_next_claim(self):
+        self.assert_partial_delivery(2)
 
     def test_missing_key_retries_but_ambiguous_recipient_is_held(self):
         _, args = self.digest()

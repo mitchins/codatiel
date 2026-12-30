@@ -1269,6 +1269,10 @@ def _retarget_event(store, ev):
     # Keep one retry counter if the new branch advances during a hold.
     # The compare and final live check still use the latest exact SHA.
     key = f"retarget-{ev['_grant'][1]}-{pr}-{head}-{replacement['base']}"
+    # Preserve existing holds and their retry counts. If a completed
+    # generation already used this key, disambiguate by the stable parent.
+    if _original_outcome(store.delivery_get(key))[0] == "completed":
+        key += "-" + hashlib.sha256(previous["delivery_id"].encode()).hexdigest()
     return dict(ev, _replacement_base=base, delivery_id=key)
 
 

@@ -130,7 +130,8 @@ def _submit(send, address, subject, text, html):
         return {"parsed": False, "error": "Unknown SMTP2GO outcome. Check the provider receipt."}
 
 
-def deliver(state, run, ident, record, send, accepted, context, model, existing, save_variant):
+def deliver(state, run, ident, record, send, accepted, context, model, existing,
+            save_variant, save_acceptance):
     recipients, sender = record["to"], record["sender"]
     prior = _legacy_proofs(existing, record, accepted)
     if not state:
@@ -142,6 +143,12 @@ def deliver(state, run, ident, record, send, accepted, context, model, existing,
     keys = [*digest, *reuse]
     store = event_store.Store(state / "events.sqlite")
     receipts = []
+
+    def remember(address, proof):
+        receipts.append(proof)
+        if accepted(proof) and len(recipients) > 1:
+            save_acceptance(address, receipts)
+
     try:
         for address in recipients:
             if (not expected or not scope.live_pr(state, repo, pr, ident["head_sha"])
@@ -158,7 +165,7 @@ def deliver(state, run, ident, record, send, accepted, context, model, existing,
                     continue
                 if not fresh:
                     proof = json.loads(seen[keys[0]])
-                    receipts.append({**proof, "previously_accepted": True})
+                    remember(address, {**proof, "previously_accepted": True})
                     continue
                 text, html = record["body"], record["html_body"]
                 exclude = {v for k, v in reuse.items() if k in seen}
@@ -173,7 +180,7 @@ def deliver(state, run, ident, record, send, accepted, context, model, existing,
             if proof is None:
                 proof = _submit(send, address, record["subject"], text, html)
             _finish(store.cx, recipient, fresh, proof, accepted)
-            receipts.append(proof)
+            remember(address, proof)
     finally:
         store.close()
     return receipts

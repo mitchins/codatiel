@@ -430,13 +430,20 @@ def _current_revision(cx, row):
     replacement_grant = detail.get("replacement_grant")
     if replacement_grant and replacement_grant != row.get("grant"):
         decision = ""  # An old consent interval cannot have a current budget hold.
+    attempt_base = attempt.get("base_sha")
+    if attempt.get("kind") == "incremental":
+        # An incremental diff starts at the previous reviewed head. Its
+        # target is stored separately, or inherited on older unchanged bases.
+        attempt_base = detail.get("target_base") or cp.get("last_reviewed_base")
     matched = cp.get("last_reviewed_head") == head and cp.get("last_reviewed_base") == row["base"]
-    stale = bool(good and (good != head or not matched))
+    inconclusive = attempt.get("head_sha") == head and attempt.get("status") == "inconclusive"
+    stale = bool((good and (good != head or not matched))
+                 or (inconclusive and attempt_base != row["base"] and not matched))
     if cp.get("status") == "in_progress" and cp.get("in_progress_head") == head:
         status, reason = "running", "Review in progress"
     elif cp.get("status") == "interrupted" and cp.get("in_progress_head") in (head, "", None):
         status, reason = "failed", "Interrupted review. Check spend, then run events review for this head."
-    elif (attempt.get("head_sha") == head and attempt.get("status") == "inconclusive"
+    elif ((inconclusive and attempt_base == row["base"])
           or matched and cp.get("last_result") == "inconclusive" and not attempt):
         status, reason = "inconclusive", "Review could not reach a conclusion"
     elif matched and good == head:
@@ -471,7 +478,7 @@ def _current_revision(cx, row):
         status, reason = "queued", "Waiting for the worker"
     elif stale:
         status, reason = "stale", "Current revision needs a review"
-        if good == head and not matched:
+        if (good == head or inconclusive) and not matched:
             reason = "The target branch changed. Waiting for a new PR commit or a manual review."
     else:
         status, reason = "pending", "Awaiting eligibility check"

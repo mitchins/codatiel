@@ -1607,6 +1607,20 @@ def _record_delivery_history(run_dir: Path, entry: dict) -> None:
         pass
 
 
+def _recipient_receipt(receipts, total):
+    if total == 1:
+        return receipts[0]
+    accepted = sum(_receipt_delivered(proof) for proof in receipts)
+    # Readers of older receipts treat any success with zero failures as
+    # complete. Keep all unconfirmed addresses in failed and identify the
+    # not-yet-attempted subset separately.
+    summary = {"parsed": True, "succeeded": accepted, "failed": total - accepted,
+               "per_recipient": list(receipts)}
+    if len(receipts) < total:
+        summary["pending"] = total - len(receipts)
+    return summary
+
+
 def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
                    transport: Any = None,
                    subject: str | None = None,
@@ -1739,15 +1753,24 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
                 _record_delivery_history(run_dir, {"outcome": "prepared", "recipient": address,
                                                    "subject": subj, **variant})
 
+            def save_acceptance(address, receipts):
+                # Persist a confirmed prefix before the next consent or PR check.
+                proof = receipts[-1]
+                variant = record.get("recipient_bodies", {}).get(address, record)
+                record["transport_receipt"] = _recipient_receipt(receipts, len(to))
+                write_json(run_dir / "delivery.json", record)
+                _record_delivery_history(run_dir, {
+                    "outcome": "previously-accepted" if proof.get("previously_accepted") else "accepted",
+                    "recipient": address, "subject": subj, "body_sha256": variant["body_sha256"],
+                    "html_sha256": variant["html_sha256"], "receipt": proof})
+
             receipts = mail_delivery.deliver(
                 state, run_dir, _ident, record, send, _receipt_delivered, context,
-                _model if text_body is None else None, None if force else existing, save_variant)
+                _model if text_body is None else None, None if force else existing,
+                save_variant, save_acceptance)
             if all(r.get("previously_accepted") for r in receipts):
                 record["delivery"] = "already-delivered"
-            accepted = sum(_receipt_delivered(r) for r in receipts)
-            receipt = receipts[0] if len(receipts) == 1 else {
-                "parsed": True, "succeeded": accepted, "failed": len(to) - accepted,
-                "per_recipient": receipts}
+            receipt = _recipient_receipt(receipts, len(to))
         else:
             receipt = send(to, subj, text, html_body)
     except Exception as exc:
