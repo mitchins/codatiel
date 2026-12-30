@@ -628,6 +628,7 @@ class PackagedWorker(unittest.TestCase):
             scope.checked_run(self.state, self.state.parent)
 
     def test_unsent_variant_write_failure_releases_only_the_unsent_recipient(self):
+        import hashlib
         run, args = self.digest()
         def items(count):
             rows = [{"revised_comment": f"Finding {i}", "target": {"symbol": str(i)}} for i in range(count)]
@@ -655,6 +656,18 @@ class PackagedWorker(unittest.TestCase):
             for call in smtp.call_args_list:
                 self.assertNotIn("Finding 0", call.args[3])
                 self.assertIn("Finding 1", call.args[3])
+            history = [json.loads(line) for line in (run / "delivery-history.jsonl").read_text().splitlines()]
+            replay, = [h for h in history if h["outcome"] == "previously-accepted"]
+            self.assertEqual(replay["recipient"], "one@example.com")
+            self.assertNotIn("body_sha256", replay)
+            self.assertNotIn("html_sha256", replay)
+            accepted = [h for h in history if h["outcome"] == "accepted"]
+            for entry, call in zip(accepted[-2:], smtp.call_args_list, strict=True):
+                self.assertEqual(entry["recipient"], call.args[0][0])
+                self.assertEqual(entry["body_sha256"], hashlib.sha256(call.args[3].encode()).hexdigest())
+                self.assertEqual(entry["html_sha256"], hashlib.sha256(call.args[4].encode()).hexdigest())
+            for summary in history[-2:]:
+                self.assertNotIn("body_sha256", summary)
 
     def test_recipient_specific_bytes_are_recorded_before_send(self):
         import hashlib

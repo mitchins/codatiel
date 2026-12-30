@@ -67,7 +67,7 @@ def _legacy_proofs(existing, record, accepted):
     proofs = receipt.get("per_recipient", []) if isinstance(receipt, dict) else []
     if len(to) == 1:
         proofs = [receipt]
-    return {a: r for a, r in zip(to, proofs) if accepted(r)}
+    return {a: {**r, "previously_accepted": True} for a, r in zip(to, proofs) if accepted(r)}
 
 
 def adopt_history(store, repo, repo_id):

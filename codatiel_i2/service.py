@@ -1607,6 +1607,24 @@ def _record_delivery_history(run_dir: Path, entry: dict) -> None:
         pass
 
 
+def _message_evidence(record, receipt, address=None):
+    """Only attribute hashes to receipts for a single known message body."""
+    # Acceptance can be reused across runs and across filtered variants.
+    # An item receipt cannot identify the original bytes in the current run.
+    if isinstance(receipt, dict) and (receipt.get("previously_accepted") or any(
+            isinstance(p, dict) and p.get("previously_accepted")
+            for p in receipt.get("per_recipient") or [])):
+        return {}
+    variants = record.get("recipient_bodies") or {}
+    if address is None and variants:
+        if len(record["to"]) != 1:
+            return {}  # A mixed batch has per-recipient evidence only.
+        address = record["to"][0]
+    body = variants.get(address, record)
+    return {"subject": record["subject"], "body_sha256": body["body_sha256"],
+            "html_sha256": body.get("html_sha256")}
+
+
 def _recipient_receipt(receipts, total):
     if total == 1:
         return receipts[0]
@@ -1720,9 +1738,8 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
         existing["delivery"] = "already-delivered"
         write_json(run_dir / "delivery.json", existing)
         _record_delivery_history(run_dir, {
-            "outcome": "already-delivered", "subject": subj,
-            "body_sha256": body_sha256,
-            "receipt": existing.get("transport_receipt") or {}})
+            "outcome": "already-delivered", **_message_evidence(existing, existing["transport_receipt"]),
+            "receipt": existing["transport_receipt"]})
         return existing
     # Durable pre-send record: the exact bodies and their hashes are
     # persisted BEFORE transport, so an accepted-but-unpreserved digest
@@ -1756,13 +1773,11 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
             def save_acceptance(address, receipts):
                 # Persist a confirmed prefix before the next consent or PR check.
                 proof = receipts[-1]
-                variant = record.get("recipient_bodies", {}).get(address, record)
                 record["transport_receipt"] = _recipient_receipt(receipts, len(to))
                 write_json(run_dir / "delivery.json", record)
                 _record_delivery_history(run_dir, {
                     "outcome": "previously-accepted" if proof.get("previously_accepted") else "accepted",
-                    "recipient": address, "subject": subj, "body_sha256": variant["body_sha256"],
-                    "html_sha256": variant["html_sha256"], "receipt": proof})
+                    "recipient": address, "receipt": proof, **_message_evidence(record, proof, address)})
 
             receipts = mail_delivery.deliver(
                 state, run_dir, _ident, record, send, _receipt_delivered, context,
@@ -1783,8 +1798,7 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
     write_json(run_dir / "delivery.json", record)
     _record_delivery_history(run_dir, {
         "outcome": "sent" if _receipt_delivered(receipt, len(to)) else "unconfirmed",
-        "subject": subj,
-        "body_sha256": body_sha256,
+        **_message_evidence(record, receipt),
         "receipt": receipt if isinstance(receipt, dict) else {}})
     return record
 
