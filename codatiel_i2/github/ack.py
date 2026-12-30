@@ -60,7 +60,7 @@ from codatiel_i2.github import comments as comments_mod
 MARKER_KIND = "codatiel-ack"
 MAX_HISTORY = 4
 
-STATES = ("queued", "deferred", "in_progress", "completed", "superseded",
+STATES = ("queued", "deferred", "in_progress", "completed", "inconclusive", "superseded",
           "failed")
 
 _STATE_LABEL = {
@@ -68,6 +68,7 @@ _STATE_LABEL = {
     "deferred": "deferred",
     "in_progress": "review running",
     "completed": "reviewed",
+    "inconclusive": "inconclusive",
     "superseded": "superseded",
     "failed": "failed",
 }
@@ -77,6 +78,7 @@ _LABEL_TO_STATE = {
     "deferred": "deferred",
     "review running": "in_progress",
     "reviewed": "completed",
+    "inconclusive": "inconclusive",
     "superseded": "superseded",
     "failed": "failed",
 }
@@ -89,6 +91,7 @@ _STATE_RANK = {
     "queued": 1,
     "in_progress": 2,
     "completed": 3,
+    "inconclusive": 3,
     "superseded": 3,
     "failed": 3,
 }
@@ -96,7 +99,7 @@ _STATE_RANK = {
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEAD_RE = re.compile(r"`([0-9a-f]{7,40})`")
 _STATUS_RE = re.compile(
-    r"^(queued|deferred|review running|reviewed|superseded|failed)"
+    r"^(queued|deferred|review running|reviewed|inconclusive|superseded|failed)"
     r"\b[.:]?\s*(.*)$")
 
 
@@ -137,6 +140,7 @@ _SUPERSEDED_BY_RE = re.compile(
 _RENDER_SUFFIXES = (
     "Findings are not ready — they appear only after the review finishes.",
     "No review has run on this commit.",
+    "No review has run on this range.",
 )
 
 
@@ -177,7 +181,7 @@ def render_ack(*, repo: str, pr: int, head: str, state: str,
         current += (" Findings are not ready — they appear only after "
                     "the review finishes.")
     elif state in ("queued", "deferred"):
-        current += " No review has run on this commit."
+        current += " No review has run on this range."
     lines.append(current)
     lines.append("")
     kept = [(h, s, d) for (h, s, d) in history
@@ -252,7 +256,7 @@ def _enrich_history(store: Any, repo: str, pr: int,
     """
     out: list[tuple[str, str, str]] = []
     for h, s, d in history:
-        if s == "completed":
+        if s in ("completed", "inconclusive"):
             out.append((h, s, d))
             continue
         try:
@@ -264,6 +268,12 @@ def _enrich_history(store: Any, repo: str, pr: int,
             continue
         try:
             detail = json.loads(row.get("detail") or "{}")
+            if detail.get("history_only") or detail.get("publication_pending"):
+                out.append((h, s, d))
+                continue
+            if detail.get("review_status") == "inconclusive":
+                out.append((str(row.get("head_sha") or h), "inconclusive", ""))
+                continue
             run_id = str(detail.get("run_id") or "")
             pub = store.publication_get(
                 repo, int(pr), str(row.get("head_sha") or ""), run_id) \
@@ -382,7 +392,7 @@ def _history_for(parsed: dict | None, head: str, state: str,
 def sync_ack(*, repo: str, pr: int, head: str, state: str,
              detail: str = "", findings_comment_id: str = "",
              live_head: str = "", store: Any = None,
-             gh: Callable | None = None) -> dict:
+             gh: Callable | None = None, replacement_base: str = "") -> dict:
     """Create or update the PR ack comment. Never raises.
 
     Returns an outcome dict (``posted`` / ``updated`` / ``already-current`` /
@@ -393,7 +403,7 @@ def sync_ack(*, repo: str, pr: int, head: str, state: str,
         return _sync_ack(repo=repo, pr=pr, head=head, state=state,
                          detail=detail,
                          findings_comment_id=findings_comment_id,
-                         live_head=live_head, store=store, gh=gh)
+                         live_head=live_head, store=store, gh=gh, replacement_base=replacement_base)
     except Exception as exc:  # noqa: BLE001 - ack never blocks review
         return {"outcome": "error",
                 "reason": f"{type(exc).__name__}: {exc}"[:300],
@@ -403,7 +413,7 @@ def sync_ack(*, repo: str, pr: int, head: str, state: str,
 def _sync_ack(*, repo: str, pr: int, head: str, state: str,
               detail: str, findings_comment_id: str,
               live_head: str, store: Any,
-              gh: Callable | None) -> dict:
+              gh: Callable | None, replacement_base: str) -> dict:
     if state not in _STATE_LABEL:
         return {"outcome": "refused", "reason": f"unknown state {state!r}",
                 "repo": repo, "pr": pr, "head_sha": head}
@@ -428,6 +438,9 @@ def _sync_ack(*, repo: str, pr: int, head: str, state: str,
         return {"outcome": "refused",
                 "reason": "GitHub comments not armed; ack HOLD",
                 "repo": repo, "pr": pr_int, "head_sha": head}
+    from codatiel_i2.scope import publication_allowed
+    if not publication_allowed(store, repo, "status"):
+        return {"outcome": "refused", "reason": "Status comments are off for this repository"}
     call = gh or comments_mod.real_gh
     try:
         comments = comments_mod.list_issue_comments(repo, pr_int, call
@@ -454,7 +467,8 @@ def _sync_ack(*, repo: str, pr: int, head: str, state: str,
     # No-regression rule, same head: a lower lifecycle rank never
     # replaces a higher one (a deferred gate event must not wipe a
     # completed or in-progress status for the same head).
-    if parsed is not None and _same_head(parsed["head"], head):
+    # Only a confirmed retarget starts a new lifecycle at the same head.
+    if not replacement_base and parsed is not None and _same_head(parsed["head"], head):
         if _STATE_RANK.get(parsed["state"], -1) > \
                 _STATE_RANK.get(state, -1):
             return {"outcome": "already-current",
@@ -475,6 +489,10 @@ def _sync_ack(*, repo: str, pr: int, head: str, state: str,
                            f"closed/merged PRs"),
                 "repo": repo, "pr": pr_int, "head_sha": head}
     live_sha = str(live.get("head_sha") or "")
+    if replacement_base and (live_sha != head or live.get("base_sha") != replacement_base):
+        return {"outcome": "refused", "reason": "Replacement range changed"}
+    if not publication_allowed(store, repo, "status", live=live):
+        return {"outcome": "refused", "reason": "Status permission changed"}
     # Currency rule: an obsolete head never replaces the live head's
     # status. The obsolete outcome joins the history instead; the live
     # head stays current (re-rendered losslessly, link included).

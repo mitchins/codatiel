@@ -36,7 +36,7 @@ class FakeGH:
             return comment
         if path.endswith(f"/pulls/{PR}"):
             return {"head": {"sha": self.head},
-                    "base": {"sha": A40},
+                    "base": {"sha": A40, "repo": {"id": 1}},
                     "state": "open", "merged": False, "draft": False}
         if "files" in path:
             return [{"filename": "src/w.py"}]
@@ -100,6 +100,8 @@ def _armed_review(store, run_dir: Path, *, now=1000.0):
 
 @pytest.fixture
 def store(tmp_path: Path):
+    from tests.scope_helpers import grant
+    grant(tmp_path)
     st = S.Store(tmp_path / "events.sqlite")
     yield st
     st.close()

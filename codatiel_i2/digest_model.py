@@ -298,7 +298,7 @@ def _semdup_entry(sem: dict) -> dict:
 
 
 def build_review_model(run_dir: Path | str,
-                       context: str | None = None) -> dict:
+                       context: str | None = None, *, exclude_reuse=frozenset()) -> dict:
     """Assemble the delivery-independent review model from artifacts."""
     run_dir = Path(run_dir)
     run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
@@ -319,6 +319,11 @@ def build_review_model(run_dir: Path | str,
             sem = {}
     except OSError:
         sem = {}
+    if exclude_reuse and sem:
+        from codatiel_i2.event_pipeline import _finding_hash_from_row
+        sem["published"] = [p for p in (sem.get("published") or [])
+                            if _finding_hash_from_row(p) not in exclude_reuse]
+        sem.pop("opportunity_groups", None)
     ctx = parse_event_context(context)
     # IDENTITY-01: the (repo, PR, SHAs, run) identity is bound to the
     # run dir, never taken from the caller label. The label may only

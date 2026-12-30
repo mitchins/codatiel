@@ -24,7 +24,8 @@
 <td><span class="chip {{ x["state"] }}">{{ x["decision"] }}</span></td>
 <td>{{ (x["reason"] or "")[:160] }}</td><td>{{ x["cost_usd"] if x["cost_usd"] is not none else "—" }}</td></tr>{% endfor %}</table>
 {% else %}<p class="note">No deliveries recorded.</p>{% endif %}
-<h2>Budget refusals (latest)</h2>
+<h2>Budget refusal history</h2>
+<p>These include older commits. <a href="/overview">See current pull requests</a>.</p>
 {% if d.get("budget_refusals") %}
 <table><tr><th>PR</th><th>Decision</th><th>Reason</th></tr>
 {% for x in d["budget_refusals"] %}<tr><td><a href="/pr/{{ x["repo"] }}/{{ x["pr"] }}">{{ x["repo"] }}#{{ x["pr"] }}</a></td>
