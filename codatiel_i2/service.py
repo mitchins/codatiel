@@ -1805,7 +1805,7 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
     record["transport_receipt"] = receipt
     write_json(run_dir / "delivery.json", record)
     _record_delivery_history(run_dir, {
-        "outcome": "sent" if _receipt_delivered(receipt, len(to)) else "unconfirmed",
+        "outcome": record.get("delivery") or ("sent" if _receipt_delivered(receipt, len(to)) else "unconfirmed"),
         **_message_evidence(record, receipt),
         "receipt": receipt if isinstance(receipt, dict) else {}})
     return record
