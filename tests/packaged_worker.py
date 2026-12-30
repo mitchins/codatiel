@@ -706,6 +706,21 @@ class PackagedWorker(unittest.TestCase):
         self.assertEqual([json.loads(line)["outcome"] for line in
                           (run / "delivery-history.jsonl").read_text().splitlines()], ["sent", "already-delivered"])
 
+    def test_custom_tuple_with_reused_acceptance_never_claims_current_hashes(self):
+        run, _ = self.digest()
+        def send(*args):
+            return {"ok": True, "per_recipient": ({"previously_accepted": True}, {"ok": True})}
+
+        for _ in range(2):
+            service.deliver_shadow(run, to=["one@example.com", "two@example.com"],
+                                   sender="bot@example.com", transport=send)
+        history = [json.loads(line) for line in (run / "delivery-history.jsonl").read_text().splitlines()]
+        self.assertEqual([h["outcome"] for h in history], ["sent", "already-delivered"])
+        for entry in history:
+            self.assertTrue(entry["receipt"]["per_recipient"][0]["previously_accepted"])
+            self.assertNotIn("body_sha256", entry)
+            self.assertNotIn("html_sha256", entry)
+
     def test_recipient_specific_bytes_are_recorded_before_send(self):
         import hashlib
         run, args = self.digest()

@@ -1613,7 +1613,7 @@ def _message_evidence(record, receipt, address=None):
     # An item receipt cannot identify the original bytes in the current run.
     if isinstance(receipt, dict):
         proofs = receipt.get("per_recipient")
-        if receipt.get("previously_accepted") or (isinstance(proofs, list) and any(
+        if receipt.get("previously_accepted") or (isinstance(proofs, (list, tuple)) and any(
                 isinstance(p, dict) and p.get("previously_accepted") for p in proofs)):
             return {}
     variants = record.get("recipient_bodies") or {}
