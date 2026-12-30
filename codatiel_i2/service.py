@@ -1611,16 +1611,21 @@ def _message_evidence(record, receipt, address=None):
     """Only attribute hashes to receipts for a single known message body."""
     # Acceptance can be reused across runs and across filtered variants.
     # An item receipt cannot identify the original bytes in the current run.
-    if isinstance(receipt, dict) and (receipt.get("previously_accepted") or any(
-            isinstance(p, dict) and p.get("previously_accepted")
-            for p in receipt.get("per_recipient") or [])):
-        return {}
+    if isinstance(receipt, dict):
+        proofs = receipt.get("per_recipient")
+        if receipt.get("previously_accepted") or (isinstance(proofs, list) and any(
+                isinstance(p, dict) and p.get("previously_accepted") for p in proofs)):
+            return {}
     variants = record.get("recipient_bodies") or {}
+    if not isinstance(variants, dict):
+        return {}
     if address is None and variants:
         if len(record["to"]) != 1:
             return {}  # A mixed batch has per-recipient evidence only.
         address = record["to"][0]
     body = variants.get(address, record)
+    if not isinstance(body, dict) or not body.get("body_sha256"):
+        return {}
     return {"subject": record["subject"], "body_sha256": body["body_sha256"],
             "html_sha256": body.get("html_sha256")}
 
@@ -1770,19 +1775,22 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
                 _record_delivery_history(run_dir, {"outcome": "prepared", "recipient": address,
                                                    "subject": subj, **variant})
 
-            def save_acceptance(address, receipts):
-                # Persist a confirmed prefix before the next consent or PR check.
+            def save_recipient(address, receipts):
+                # Record each result before the next consent or PR check.
                 proof = receipts[-1]
                 record["transport_receipt"] = _recipient_receipt(receipts, len(to))
                 write_json(run_dir / "delivery.json", record)
+                outcome = "accepted" if _receipt_delivered(proof) else "unconfirmed"
+                if isinstance(proof, dict) and proof.get("previously_accepted"):
+                    outcome = "previously-accepted"
                 _record_delivery_history(run_dir, {
-                    "outcome": "previously-accepted" if proof.get("previously_accepted") else "accepted",
-                    "recipient": address, "receipt": proof, **_message_evidence(record, proof, address)})
+                    "outcome": outcome, "recipient": address, "receipt": proof,
+                    **_message_evidence(record, proof, address)})
 
             receipts = mail_delivery.deliver(
                 state, run_dir, _ident, record, send, _receipt_delivered, context,
                 _model if text_body is None else None, None if force else existing,
-                save_variant, save_acceptance)
+                save_variant, save_recipient)
             if all(r.get("previously_accepted") for r in receipts):
                 record["delivery"] = "already-delivered"
             receipt = _recipient_receipt(receipts, len(to))

@@ -131,24 +131,29 @@ def _submit(send, address, subject, text, html):
 
 
 def deliver(state, run, ident, record, send, accepted, context, model, existing,
-            save_variant, save_acceptance):
+            save_variant, save_recipient):
     recipients, sender = record["to"], record["sender"]
     prior = _legacy_proofs(existing, record, accepted)
+    receipts = []
+
+    def remember(address, proof):
+        receipts.append(proof)
+        if len(recipients) > 1:
+            save_recipient(address, receipts)
+
     if not state:
-        return [prior[a] if a in prior else _submit(send, a, record["subject"], record["body"],
-                                                 record["html_body"]) for a in recipients]
+        for address in recipients:
+            proof = prior.get(address)
+            if proof is None:
+                proof = _submit(send, address, record["subject"], record["body"], record["html_body"])
+            remember(address, proof)
+        return receipts
+
     repo, pr = ident["repo_slug"], ident["pr_number"]
     expected = scope.grant(state, repo)
     digest, reuse = _items(run, record, model)
     keys = [*digest, *reuse]
     store = event_store.Store(state / "events.sqlite")
-    receipts = []
-
-    def remember(address, proof):
-        receipts.append(proof)
-        if accepted(proof) and len(recipients) > 1:
-            save_acceptance(address, receipts)
-
     try:
         for address in recipients:
             if (not expected or not scope.live_pr(state, repo, pr, ident["head_sha"])

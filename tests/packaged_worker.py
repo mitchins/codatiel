@@ -669,6 +669,43 @@ class PackagedWorker(unittest.TestCase):
             for summary in history[-2:]:
                 self.assertNotIn("body_sha256", summary)
 
+    def test_unmanaged_retry_keeps_fresh_recipient_hashes(self):
+        import hashlib
+        run, _ = self.digest()
+        addresses = ["one@example.com", "two@example.com"]
+        accepted = {"parsed": True, "succeeded": 1, "failed": 0}
+        rejected = {"parsed": True, "succeeded": 0, "failed": 1}
+        with patch.dict(os.environ, CODATIEL_MANAGED="0", CODATIEL_DEV_STATE=str(self.state / "legacy")), \
+                patch.object(service, "_smtp2go_send", side_effect=[accepted, rejected, rejected, accepted]) as smtp:
+            self.assertIsNone(scope.configured_state())
+            for expected in (1, 1, 2):
+                record = service.deliver_shadow(run, to=addresses, sender="bot@example.com")
+                self.assertEqual(record["transport_receipt"]["succeeded"], expected)
+        self.assertEqual([call.args[0] for call in smtp.call_args_list], [[addresses[0]]] + [[addresses[1]]] * 3)
+        history = [json.loads(line) for line in (run / "delivery-history.jsonl").read_text().splitlines()]
+        replay = [h for h in history if h["outcome"] == "previously-accepted"]
+        self.assertEqual(len(replay), 2)
+        self.assertTrue(all("body_sha256" not in h for h in replay))
+        attempts = [h for h in history if h.get("recipient") == addresses[1]]
+        self.assertEqual([h["outcome"] for h in attempts], ["unconfirmed", "unconfirmed", "accepted"])
+        for attempt, call in zip(attempts, smtp.call_args_list[1:], strict=True):
+            self.assertEqual(attempt["body_sha256"], hashlib.sha256(call.args[3].encode()).hexdigest())
+            self.assertEqual(attempt["html_sha256"], hashlib.sha256(call.args[4].encode()).hexdigest())
+
+    def test_custom_transport_metadata_cannot_break_history_or_retry(self):
+        from unittest.mock import Mock
+        run, _ = self.digest()
+        send = Mock(return_value={"ok": True, "per_recipient": 1})
+        send.preview = False
+        def deliver():
+            return service.deliver_shadow(run, to=["one@example.com", "two@example.com"],
+                                          sender="bot@example.com", transport=send)
+        self.assertTrue(deliver()["transport_receipt"]["ok"])
+        self.assertEqual(deliver()["delivery"], "already-delivered")
+        send.assert_called_once()
+        self.assertEqual([json.loads(line)["outcome"] for line in
+                          (run / "delivery-history.jsonl").read_text().splitlines()], ["sent", "already-delivered"])
+
     def test_recipient_specific_bytes_are_recorded_before_send(self):
         import hashlib
         run, args = self.digest()
