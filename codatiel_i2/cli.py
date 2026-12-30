@@ -1712,38 +1712,6 @@ def cmd_events(args) -> dict:
             except store_mod.StoreError as exc:
                 return {"status": "failed", "stage": "recover",
                         "error": str(exc)}
-            # PROD-01 Track B: operator pre-inference gate (pause,
-            # allowlist narrowing, effective daily budget). Records a
-            # $0 decision with no inference when closed.
-            try:
-                gate = opcfg_mod.ingest_gate(cfg, store, ev)
-            except opcfg_mod.OperatorConfigError as exc:
-                return {"status": "failed", "stage": "operator-config",
-                        "error": str(exc)}
-            if gate is not None:
-                row = store.delivery_record(
-                    delivery_id=ev["delivery_id"],
-                    event_type=ev["event"],
-                    action=ev.get("action") or "",
-                    repo=ev.get("repo") or "",
-                    pr=int(ev.get("pr_number") or 0),
-                    head_sha=ev.get("head_sha") or "",
-                    decision=gate["decision"], reason=gate["reason"],
-                    cost_usd=0.0, detail={"operator_gate": True},
-                    now=cfg.clock())
-                # CODATIEL-ACK-01: the synchronous poller acknowledges
-                # deferred heads on ticks when the worker is between
-                # reviews. Ticks serialize fully under the cron flock
-                # (inference holds it), so while a review runs no tick —
-                # and no deferred ack — fires; the first tick after the
-                # worker frees emits it. Only the in-progress ack is
-                # truly pre-inference. A stored terminal outcome for this
-                # head always wins over a blind deferred request.
-                if ev.get("pr_number") and gate["decision"] in (
-                        "skipped:paused", "skipped:ceiling"):
-                    pipe_mod.gate_ack(store=store, ev=ev, row=row,
-                                      gate=gate)
-                return {"status": "skipped", **row}
             transport_kind = os.environ.get("CODATIEL_EVENTS_TRANSPORT",
                                             "fixture")
             transport = None
@@ -1774,7 +1742,9 @@ def cmd_events(args) -> dict:
                         "(email_enabled=false); refusing send")
             try:
                 row = pipe_mod.process_event(
-                    cfg=cfg, store=store, ev=ev, transport=transport)
+                    cfg=cfg, store=store, ev=ev, transport=transport, apply_gate=True)
+            except opcfg_mod.OperatorConfigError as exc:
+                return {"status": "failed", "stage": "operator-config", "error": str(exc)}
             except store_mod.StoreError as exc:
                 return {"status": "failed", "stage": "process",
                         "error": str(exc)}

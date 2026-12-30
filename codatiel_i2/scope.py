@@ -107,6 +107,11 @@ def reconcile_email(state, target):
         write(state / "scope.json", rules)
 
 
+def revisions(groups):
+    """Consent snapshot used to commit a scan and check its coverage."""
+    return {g["key"]: g["revision"] for g in groups}
+
+
 def groups(state, *, target=None):
     inventory = read(state / "inventory.json", [])
     if not isinstance(inventory, list):

@@ -668,7 +668,7 @@ def spend_on_day(store: Any, day: str) -> dict[str, Any]:
 
 
 def ingest_gate(cfg: Any, store: Any, ev: dict[str, Any],
-                settings: OperatorSettings | None = None
+                settings: OperatorSettings | None = None, *, recovering: bool | None = None
                 ) -> dict[str, Any] | None:
     """Pre-inference gate for the automatic ingest path.
 
@@ -691,9 +691,9 @@ def ingest_gate(cfg: Any, store: Any, ev: dict[str, Any],
                 "reason": f"repo {repo!r} is not in the effective "
                           "operator allowlist; refusing (no inference, "
                           "no spend)"}
-    if (scope.managed(cfg.state_dir) and ev.get("pr_number") and ev.get("head_sha")
-            and (store.pending_verification(repo, ev["pr_number"], ev["head_sha"])
-                 or store.pending_publication(repo, ev["pr_number"], ev["head_sha"]))):
+    if recovering is None and scope.managed(cfg.state_dir):
+        recovering = bool(store.pending_work(repo, ev.get("pr_number"), ev.get("head_sha")))
+    if recovering:
         return None
     daily_cap = getattr(cfg, "daily_cap_usd", None)
     if daily_cap is not None:

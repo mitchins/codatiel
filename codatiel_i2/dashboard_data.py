@@ -376,7 +376,7 @@ def current_queue(cx, state, only=None):
         data["scan_at"] = scan["at"]
         groups = scope.groups(state)
         active = {(r["name"], r["id"]) for g in groups for r in g["repos"] if r["enabled"]}
-        if scan["revisions"] != {g["key"]: g["revision"] for g in groups}:
+        if scan["revisions"] != scope.revisions(groups):
             data["coverage_warning"] = "Selection changed. Waiting for the worker to confirm it."
         elif ((state / "poll.error").exists() or (state / "inventory.error").exists()
               or poll_status({"last_successful_poll": scan["at"]})["state"] in ("error", "stale")):
@@ -425,6 +425,11 @@ def _current_revision(cx, row):
     decision = event.get("decision", "")
     if decision == "skipped:replay":
         decision = _original_decision(event)
+    detail = _parse_detail(event.get("detail"))
+    retarget = detail.get("retarget") or {}
+    replacement_grant = detail.get("replacement_grant")
+    if replacement_grant and replacement_grant != row.get("grant"):
+        decision = ""  # An old consent interval cannot have a current budget hold.
     matched = cp.get("last_reviewed_head") == head and cp.get("last_reviewed_base") == row["base"]
     stale = bool(good and (good != head or not matched))
     if cp.get("status") == "in_progress" and cp.get("in_progress_head") == head:
@@ -444,7 +449,8 @@ def _current_revision(cx, row):
           or decision == "skipped:historical"):
         status, reason = "excluded", "Waiting for the next push"
     elif decision == "skipped:ceiling":
-        exhausted = _parse_detail(event.get("detail")).get("budget_retry_attempts", 0) >= 5
+        from codatiel_i2.event_pipeline import BUDGET_RETRY_MAX_ATTEMPTS
+        exhausted = detail.get("budget_retry_attempts", 0) >= BUDGET_RETRY_MAX_ATTEMPTS
         status = "blocked"
         reason = ("Budget retries exhausted. A manual review is required." if exhausted
                   else "Budget blocked this commit. Codatiel rechecks eligibility on each scan.")
@@ -458,6 +464,9 @@ def _current_revision(cx, row):
         status, reason = "stale", "Review could not be confirmed. Check history before retrying."
     elif decision == "failed" or decision.startswith("needs_attention"):
         status, reason = "failed", "Check review history"
+    elif (decision == "completed" and not matched and retarget.get("base") == row["base"]
+          and retarget.get("grant") == row.get("grant")):
+        status, reason = "queued", "Target changed before delivery. Waiting for a full review."
     elif decision == "queued" or cp.get("queued_head") == head:
         status, reason = "queued", "Waiting for the worker"
     elif stale:

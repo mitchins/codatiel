@@ -368,7 +368,7 @@ def classify_event(ev: dict, cp: dict | None,
     if (status == "grandfathered" and not reviewed_head and head == baseline
             and not ev.get("draft")):
         return "skipped:unchanged", "Baseline recorded. Waiting for changes.", ctx
-    if (reviewed_head and head == reviewed_head and base
+    if (reviewed_head and head == reviewed_head and base and not ev.get("_replacement_base")
             and base != cp.get("last_reviewed_base") and status == "reviewed"):
         return "skipped:unchanged", "Target base moved without a new PR commit", ctx
     if status == "in_progress":
@@ -384,6 +384,8 @@ def classify_event(ev: dict, cp: dict | None,
             return "review_full", "New head after interruption. Review entire PR.", {"range": "full"}
         return "needs_attention:interrupted", \
             "prior review interrupted; operator must explicitly re-drive", ctx
+    if ev.get("_replacement_base") and (head, base) != (reviewed_head, cp.get("last_reviewed_base")):
+        return "review_full", "Delivery invalidated by a PR retarget. Review the new range.", {"range": "full"}
     if status == "inconclusive" or cp.get("last_result") == "inconclusive":
         if head and head == reviewed_head:
             return "skipped:unchanged", "Inconclusive attempt already recorded", ctx
@@ -973,7 +975,9 @@ def _head_unreviewed(store: store_mod.Store, ev: dict, head: str) -> bool:
         cp = store.checkpoint_get(ev["repo"], int(ev["pr_number"])) or {}
     except Exception:
         return False
-    if (cp.get("last_reviewed_head") or "") == head:
+    # Only a verified target change can distinguish two ranges at one head.
+    target = ev.get("_replacement_base") or None
+    if cp.get("last_reviewed_head") == head and (not target or cp.get("last_reviewed_base") == target):
         return False
     if (cp.get("status") or "") == "in_progress" and \
             (cp.get("in_progress_head") or "") == head:
@@ -982,8 +986,8 @@ def _head_unreviewed(store: store_mod.Store, ev: dict, head: str) -> bool:
         hit = store.cx.execute(
             "SELECT 1 FROM reviews WHERE repo=? AND pr=?"
             " AND head_sha=? AND status IN ('complete','inconclusive')"
-            " LIMIT 1",
-            (ev["repo"], int(ev["pr_number"]), head)).fetchone()
+            " AND (? IS NULL OR base_sha=?) LIMIT 1",
+            (ev["repo"], int(ev["pr_number"]), head, target, target)).fetchone()
     except Exception:
         return False
     return not bool(hit)
@@ -1039,6 +1043,8 @@ def _is_budget_retry(ev: dict, store: store_mod.Store,
 def _record(store: store_mod.Store, ev: dict, decision: str, reason: str,
              cost: float | None, detail: dict | None = None,
              now: float | None = None) -> dict:
+    if ev.get("_replacement_base"):
+        detail = dict(detail or {}, replacement_grant=ev["_grant"])
     return store.delivery_record(
         delivery_id=ev["delivery_id"], event_type=ev["event"],
         action=ev.get("action") or "", repo=ev.get("repo") or "",
@@ -1242,9 +1248,34 @@ def _github_delivery_posted(store, repo: str, pr: int, head_sha: str, run_id: st
         return False
 
 
+def _retarget_event(store, ev):
+    """Give only a confirmed replacement its own replay and budget-retry key."""
+    repo, pr, head = ev["repo"], ev.get("pr_number"), ev.get("head_sha")
+    base = ev.get("base_sha")
+    if not pr or not head or not base or ev.get("_manual"):
+        return ev
+    previous = store.delivery_get_completed(repo, pr, head)
+    if not previous or not _same_generation(ev, previous):
+        return ev
+    detail = _original_outcome(previous)[2]
+    if detail.get("target_base") == base:
+        # A finished replacement owns its own acknowledgement and replay.
+        if tuple(detail.get("replacement_grant", ())) == ev["_grant"]:
+            return dict(ev, delivery_id=previous["delivery_id"], _replacement_base=base)
+        return ev
+    replacement = detail.get("retarget")
+    if not replacement or tuple(replacement["grant"]) != ev["_grant"]:
+        return ev
+    # Keep one retry counter if the new branch advances during a hold.
+    # The compare and final live check still use the latest exact SHA.
+    key = f"retarget-{ev['_grant'][1]}-{pr}-{head}-{replacement['base']}"
+    return dict(ev, _replacement_base=base, delivery_id=key)
+
+
 def process_event(*, cfg: EventConfig, store: store_mod.Store,
                   ev: dict, model_factory: Any = None,
-                  transport: Any = None, ack_gh: Any = None) -> dict:
+                  transport: Any = None, ack_gh: Any = None,
+                  apply_gate: bool = False) -> dict:
     """Process one normalized event. Returns the stored delivery row.
 
     ``ack_gh`` is the injectable GitHub transport for the early
@@ -1269,18 +1300,27 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
         if (not expected or ev.get("_grant", expected) != expected
                 or (ev.get("repo_id") is not None and ev["repo_id"] != expected[1])):
             raise store_mod.StoreError("Repository identity or consent changed")
-        ev = dict(ev, _grant=expected)
+        ev = dict(ev, _grant=expected, _replacement_base="")
+        pending = store.pending_work(ev["repo"], ev.get("pr_number"), ev.get("head_sha"))
+        if not pending:
+            ev = _retarget_event(store, ev)
+    else:
+        pending = None
+    if managed or apply_gate:
+        gate = oc.ingest_gate(cfg, store, ev, recovering=bool(pending))
+        if gate:
+            row = _record(store, ev, gate["decision"], gate["reason"], 0.0,
+                          detail={"operator_gate": True}, now=now)
+            if ev.get("pr_number") and gate["decision"] in ("skipped:paused", "skipped:ceiling"):
+                gate_ack(store=store, ev=ev, row=row, gate=gate, ack_gh=ack_gh)
+            return row
+    if managed:
         if not scope.permits(cfg.state_dir, ev["repo"]):
             raise store_mod.StoreError("Review permission revoked or paused")
-        sealed = store.pending_publication(ev["repo"], ev.get("pr_number"), ev.get("head_sha"))
-        if sealed:
-            return _restore_publication(cfg, store, ev, sealed, model_factory, transport, now, ack_gh)
-        pending = store.pending_verification(ev["repo"], ev.get("pr_number"), ev.get("head_sha"))
         if pending:
+            if pending["decision"] == "completed":
+                return _restore_publication(cfg, store, ev, pending, model_factory, transport, now, ack_gh)
             return _restore_verified(cfg, store, ev, pending, expected, model_factory, transport, now, ack_gh)
-        gate = oc.ingest_gate(cfg, store, ev)
-        if gate:
-            return _record(store, ev, gate["decision"], gate["reason"], 0.0, now=now)
     prior = store.delivery_get(ev["delivery_id"])
     if prior and prior.get("decision") == "skipped:verification_pending":
         return _restore_verified(cfg, store, ev, prior, expected, model_factory, transport, now, ack_gh)
@@ -1365,8 +1405,8 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
     # ceiling, claim atomically, run, seal.
     assert ev.get("pr_number"), "review requires a PR number"
     pr = int(ev["pr_number"])
-    if ((cp or {}).get("status") == "inconclusive"
-            and not _head_unreviewed(store, ev, ev["head_sha"])):
+    retry = (cp or {}).get("status") == "inconclusive" or ev.get("_replacement_base")
+    if retry and not _head_unreviewed(store, ev, ev["head_sha"]):
         return _finalize_delivery(store, ev, "skipped:unchanged",
                                   "Attempt recorded. Explicit retry required.", 0.0, now=now)
     access, err = resolve_access(cfg, ev["repo"])
@@ -1419,9 +1459,12 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
             f"event recorded; a later tick may bounded-retry this exact "
             f"head once budget is available (same head, live-head "
             f"confirmed, max {BUDGET_RETRY_MAX_ATTEMPTS} attempts)", 0.0, now=now)
-    live = ((scope.live_pr(cfg.state_dir, ev["repo"], pr, None,
-                           base=ev.get("base_sha")) or {}).get("head_sha")
-            if managed else get_live_head(ev["repo"], pr))
+    if managed:
+        confirmed = scope.live_pr(cfg.state_dir, ev["repo"], pr, None, base=ev.get("base_sha")) or {}
+        live = confirmed.get("head_sha")
+        ev = dict(ev, _base_ref=confirmed.get("base_ref"))
+    else:
+        live = get_live_head(ev["repo"], pr)
     if not live and managed:
         return _finalize_delivery(store, ev, "skipped:unverified",
                                   "Cannot verify the current PR head. Rechecking next scan.",
@@ -1491,6 +1534,7 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
     # the exact head under review.
     request_ack(store=store, repo=ev["repo"], pr=pr, head=to_sha,
                 state="in_progress",
+                replacement_base=ev.get("_replacement_base") or "",
                 detail=(f"claim pinned {from_sha[:12]}..{to_sha[:12]}; "
                         f"{kind} review starting."),
                 ack_gh=ack_gh)
@@ -1563,10 +1607,8 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
         if pending:
             # Persist the paid result, never run the model to recover a failed
             # GitHub lookup. Only the exact target and original cursor can seal.
-            prov["pending"] = {"paid_at": cfg.clock(), "grant": expected, "target": ev.get("base_sha"),
-                               "anchor": (cp or {}).get("last_reviewed_head") or "",
-                               "base": from_sha, "result": result, "kind": kind,
-                               "info": {k: info[k] for k in ("diff_sha", "files")}}
+            prov["pending"] = dict(_review_work(ev, kind, from_sha, result, info),
+                                   paid_at=cfg.clock(), anchor=(cp or {}).get("last_reviewed_head") or "")
         final = _finalize_delivery(
             store, ev, "skipped:verification_pending" if pending else "skipped:stale_superseded",
             f"head {to_sha[:12]} went stale during inference "
@@ -1615,6 +1657,13 @@ def process_event(*, cfg: EventConfig, store: store_mod.Store,
                           _claimed_auto_run, access, model_factory, transport, now, ack_gh)
 
 
+def _review_work(ev, kind, base, result, info):
+    """Pin the same range and consent for verification and delivery recovery."""
+    return {"target": ev.get("base_sha"), "grant": ev.get("_grant"), "kind": kind,
+            "base_ref": ev.get("_base_ref"), "replacement_base": ev.get("_replacement_base"),
+            "base": base, "result": result, "info": {k: info[k] for k in ("files", "diff_sha")}}
+
+
 def _restore_verified(cfg, store, ev, prior, expected, model_factory, transport, now, ack_gh):
     from codatiel_i2 import scope
     repo, pr, head = ev["repo"], ev["pr_number"], ev["head_sha"]
@@ -1622,7 +1671,8 @@ def _restore_verified(cfg, store, ev, prior, expected, model_factory, transport,
     if not pending or not expected or not _same_generation(ev, prior):
         return prior
     cp = store.checkpoint_get(repo, pr) or {}
-    if not scope.live_pr(cfg.state_dir, repo, pr, head, base=ev.get("base_sha")):
+    live = scope.live_pr(cfg.state_dir, repo, pr, head, base=ev.get("base_sha"))
+    if not live:
         return prior
     if (tuple(pending["grant"]) != expected
             or (cp.get("last_reviewed_head") or "") != pending["anchor"]):
@@ -1632,6 +1682,10 @@ def _restore_verified(cfg, store, ev, prior, expected, model_factory, transport,
                          (prior["delivery_id"],))
         return store.delivery_get(prior["delivery_id"])
     manual = prior["event_type"] == "explicit_review"
+    history_only = manual or ev.get("_manual")
+    ev = dict(ev, _replacement_base=pending.get("replacement_base"), _base_ref=pending.get("base_ref"),
+              _next_target=None if history_only else _replacement_target(pending, live),
+              base_sha=pending["target"], _history_only=history_only or pending["target"] != live["base_sha"])
     if (cp.get("status") == "in_progress"
             or (not manual and not _head_unreviewed(store, ev, head))):
         return prior
@@ -1640,9 +1694,7 @@ def _restore_verified(cfg, store, ev, prior, expected, model_factory, transport,
                                                 target_base=pending["target"], now=now) != "claimed":
         return prior
     token = store.checkpoint_get(repo, pr)["in_progress_run"]
-    ev = dict(ev, delivery_id=prior["delivery_id"], _paid_at=pending["paid_at"],
-              _history_only=manual or ev.get("_manual") or pending["target"] != ev.get("base_sha"),
-              base_sha=pending["target"])
+    ev = dict(ev, delivery_id=prior["delivery_id"], _paid_at=pending["paid_at"])
     return _seal_verified(cfg, store, ev, pr, pending["base"], head, pending["kind"],
                           pending["info"], pending["result"], token, access, model_factory,
                           transport, now, ack_gh)
@@ -1655,8 +1707,7 @@ def _seal_verified(cfg, store, ev, pr, from_sha, to_sha, kind, info, result, tok
     unknown = bool(result.get("cost_unknown")) or cost is None
     history_only = bool(ev.get("_history_only") or (ev.get("_grant")
                         and scope.grant(cfg.state_dir, ev["repo"]) != ev["_grant"]))
-    work = {"target": ev.get("base_sha"), "grant": ev.get("_grant"), "kind": kind,
-            "base": from_sha, "result": result, "info": {k: info[k] for k in ("files", "diff_sha")}}
+    work = _review_work(ev, kind, from_sha, result, info)
     # Preserve the result across a crash before commit, even on the first
     # attempt. Recovery of this exact range never invokes the model.
     if ev.get("_grant") and "_paid_at" not in ev:
@@ -1683,8 +1734,11 @@ def _seal_verified(cfg, store, ev, pr, from_sha, to_sha, kind, info, result, tok
                 cost_unknown=unknown, run_dir=result.get("run_dir") or "", now=ev.get("_paid_at"))
             detail = _provenance_detail(repo=ev["repo"], pr=pr, base=from_sha, head=to_sha,
                                         result=result, kind=kind, info=info, superseded=False)
+            detail["target_base"] = work["target"]
             if history_only:
                 detail["history_only"] = True
+                if ev.get("_next_target"):
+                    detail["retarget"] = ev["_next_target"]
             elif ev.get("_grant"):
                 detail["publication_pending"] = work
             if ev.get("_grant"):
@@ -1701,21 +1755,35 @@ def _seal_verified(cfg, store, ev, pr, from_sha, to_sha, kind, info, result, tok
     return _publish_sealed(cfg, store, ev, work, done, access, model_factory, transport, now, ack_gh)
 
 
+def _replacement_target(work, live):
+    """A known advance on the same branch stays stale. Older records lack refs."""
+    if (work["target"] == live["base_sha"]
+            or (work.get("base_ref") and work["base_ref"] == live.get("base_ref"))):
+        return None
+    return {"base": live["base_sha"], "grant": work["grant"]}
+
+
 def _restore_publication(cfg, store, ev, sealed, model_factory, transport, now, ack_gh):
     """A crash after commit can retry delivery, never inference or a second seal."""
     from codatiel_i2 import scope
     work = _original_outcome(sealed)[2]["publication_pending"]
     repo, pr, head = ev["repo"], ev["pr_number"], ev["head_sha"]
-    if not scope.live_pr(cfg.state_dir, repo, pr, head, base=ev.get("base_sha")):
+    live = scope.live_pr(cfg.state_dir, repo, pr, head, base=ev.get("base_sha"))
+    if not live:
         return sealed
     cp = store.checkpoint_get(repo, pr) or {}
-    if (tuple(work["grant"]) != ev["_grant"] or work["target"] != ev.get("base_sha")
-            or cp.get("last_run_dir") != (work["result"].get("run_dir") or "")):
+    owner = (tuple(work["grant"]) == ev["_grant"]
+             and cp.get("last_run_dir") == (work["result"].get("run_dir") or ""))
+    if not owner or work["target"] != live["base_sha"]:
+        # Retire the delivery and record any replacement in a single write.
+        detail = {"history_only": True, "target_base": work["target"]}
+        if owner and (replacement := _replacement_target(work, live)):
+            detail["retarget"] = replacement
         store.delivery_update_decision(sealed["delivery_id"], "completed",
             "Consent or range changed before delivery. Saved to history only.",
-            sealed["cost_usd"], detail={"history_only": True})
+            sealed["cost_usd"], detail=detail)
         return store.delivery_get(sealed["delivery_id"])
-    ev = dict(ev, delivery_id=sealed["delivery_id"])
+    ev = dict(ev, delivery_id=sealed["delivery_id"], _replacement_base=work.get("replacement_base"))
     # The following scan handles any newer queued revision.
     return _publish_sealed(cfg, store, ev, work, {}, None, model_factory, transport, now, ack_gh)
 
@@ -1934,7 +2002,7 @@ def stable_ack_detail(decision: str, reason: str) -> str:
 def request_ack(*, store: store_mod.Store, repo: str, pr: int,
                 head: str, state: str, detail: str = "",
                 findings_comment_id: str = "",
-                live_head: str = "",
+                live_head: str = "", replacement_base: str = "",
                 ack_gh: Any = None) -> dict:
     """Best-effort ack comment sync. Returns the outcome dict, never
     raises, never affects review, spend, email, or publication paths.
@@ -1945,8 +2013,7 @@ def request_ack(*, store: store_mod.Store, repo: str, pr: int,
     """
     from codatiel_i2.github import ack as ack_mod
     try:
-        if state == "deferred" and _head_has_review(store, repo, pr,
-                                                    head):
+        if state == "deferred" and _head_has_review(store, repo, pr, head, replacement_base):
             return {"outcome": "already-current",
                     "reason": ("head already reviewed or under review; "
                                "deferred ack suppressed"),
@@ -1954,7 +2021,7 @@ def request_ack(*, store: store_mod.Store, repo: str, pr: int,
         return ack_mod.sync_ack(
             repo=repo, pr=pr, head=head, state=state, detail=detail,
             findings_comment_id=findings_comment_id,
-            live_head=live_head, store=store, gh=ack_gh)
+            live_head=live_head, store=store, gh=ack_gh, replacement_base=replacement_base)
     except Exception as exc:  # noqa: BLE001 - ack never blocks review
         return {"outcome": "error",
                 "reason": f"{type(exc).__name__}: {exc}"[:300],
@@ -1962,19 +2029,18 @@ def request_ack(*, store: store_mod.Store, repo: str, pr: int,
 
 
 def _head_has_review(store: store_mod.Store, repo: str, pr: int,
-                     head: str) -> bool:
-    """True when the checkpoint shows this head reviewed or in flight."""
+                     head: str, replacement_base: str = "") -> bool:
+    """True when the checkpoint shows this range reviewed or in flight."""
     try:
         cp = store.checkpoint_get(repo, int(pr))
     except Exception:
         return False
     if not isinstance(cp, dict):
         return False
-    if (cp.get("last_reviewed_head") or "") == (head or "") and head:
-        return True
-    return bool(cp.get("status") == "in_progress"
-                and (cp.get("in_progress_head") or "") == (head or "")
-                and head)
+    reviewed = (cp.get("last_reviewed_head") == head
+                and (not replacement_base or cp.get("last_reviewed_base") == replacement_base))
+    running = cp.get("status") == "in_progress" and cp.get("in_progress_head") == head
+    return bool(head and (reviewed or running))
 
 
 def gate_ack(*, store: store_mod.Store, ev: dict, row: dict | None,
@@ -2004,6 +2070,7 @@ def gate_ack(*, store: store_mod.Store, ev: dict, row: dict | None,
                 store=store, repo=ev.get("repo") or "",
                 pr=int(ev.get("pr_number") or 0),
                 head=ev.get("head_sha") or "", state="deferred",
+                replacement_base=ev.get("_replacement_base") or "",
                 detail=stable_ack_detail(
                     gate.get("decision") or "",
                     gate.get("reason") or ""),
@@ -2052,11 +2119,11 @@ def _reconcile_cross_delivery(store: store_mod.Store, ev: dict,
             ev.get("head_sha") or "")
     except Exception:
         return False
-    if completed is None:
+    detail = _original_outcome(completed)[2]
+    if completed is None or not _ack_matches_range(ev, detail):
         return False
     _ack_for_terminal(store, ev, "completed",
-                      str(completed.get("reason") or ""),
-                      _original_outcome(completed)[2],
+                      str(completed.get("reason") or ""), detail,
                       ack_gh=ack_gh, live_head="")
     return True
 
@@ -2096,6 +2163,12 @@ def explicit_delivery_id(repo: str, number: int, head: str,
     return f"explicit:{repo}:{int(number)}:{head}:{run_token}"
 
 
+def _ack_matches_range(ev, detail):
+    target = detail.get("target_base")
+    return (not detail.get("history_only") and not detail.get("publication_pending")
+            and (not target or not ev.get("base_sha") or target == ev["base_sha"]))
+
+
 def _reconcile_ack_on_replay(store: store_mod.Store, ev: dict,
                              prior: dict | None,
                              ack_gh: Any = None) -> None:
@@ -2109,7 +2182,7 @@ def _reconcile_ack_on_replay(store: store_mod.Store, ev: dict,
     """
     try:
         decision, reason, detail = _original_outcome(prior)
-        if detail.get("history_only") or decision not in ACK_DECISION_STATE:
+        if not _ack_matches_range(ev, detail) or decision not in ACK_DECISION_STATE:
             return
         _ack_for_terminal(store, ev, decision, reason, detail,
                           ack_gh=ack_gh, live_head="")
@@ -2147,7 +2220,7 @@ def _ack_for_terminal(store: store_mod.Store, ev: dict, decision: str,
                 head=ev.get("head_sha") or "", state=state,
                 detail=stable_ack_detail(decision, reason),
                 findings_comment_id=findings, live_head=live_head,
-                ack_gh=ack_gh)
+                replacement_base=ev.get("_replacement_base") or "", ack_gh=ack_gh)
 
 
 def _find_by_branch(store: store_mod.Store, repo: str,

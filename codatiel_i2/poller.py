@@ -149,7 +149,7 @@ def tick(state):
         groups = scope.groups(state)
         current = {r["name"]: r for org in groups for r in org["repos"]
                    if r["enabled"] and r["name"] in cfg.repos}
-        revisions = {g["key"]: g["revision"] for g in groups}
+        revisions = scope.revisions(groups)
         grants = {r["name"]: (g["key"], r["id"], r["since"])
                   for g in groups for r in g["repos"] if r["enabled"]}
     # Never replace the last complete scan with a partial page set.
@@ -158,7 +158,7 @@ def tick(state):
     store = event_store.Store(state / "events.sqlite")
     try:
         with scope.locked(state):
-            if revisions != {g["key"]: g["revision"] for g in scope.groups(state)}:
+            if revisions != scope.revisions(scope.groups(state)):
                 return 0  # Never commit a baseline under a different consent epoch.
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             if not store.meta_get("enabled_at"):

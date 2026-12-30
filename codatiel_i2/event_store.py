@@ -273,6 +273,12 @@ class Store:
             self.cx.execute(_BEGIN)
             yield
 
+    def pending_work(self, repo, pr, head):
+        """Only an already-paid result can be recovered without a new reservation."""
+        if not pr or not head:
+            return None
+        return self.pending_publication(repo, pr, head) or self.pending_verification(repo, pr, head)
+
     def pending_publication(self, repo, pr, head):
         return _delivery_select(
             self.cx, "repo=? AND pr=? AND head_sha=? AND decision='completed'"

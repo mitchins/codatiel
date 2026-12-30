@@ -24,23 +24,21 @@ def _items(run, record, model):
     return keys, reuse
 
 
+def _recipient_key(repo_id, pr, sender, address):
+    """Keep imported receipts and live submissions in the same namespace."""
+    return scope.revision([repo_id, pr, sender, address])
+
+
 def _claim(cx, recipient, keys):
-    """A NULL receipt holds ambiguous attempts, including a worker crash after POST."""
-    cx.execute("BEGIN IMMEDIATE")
-    try:
-        prior = dict(cx.execute("SELECT item_key, receipt FROM email_acceptances "
-                                "WHERE recipient_key=?", (recipient,)))
-        if any(key in prior and prior[key] is None for key in keys):
-            cx.rollback()
-            return None, prior
-        fresh = [key for key in keys if key not in prior]
-        cx.executemany("INSERT INTO email_acceptances(recipient_key,item_key) VALUES (?,?)",
-                       [(recipient, key) for key in fresh])
-        cx.commit()
-        return fresh, prior
-    except Exception:
-        cx.rollback()
-        raise
+    """Caller commits only after preparing the exact message for this recipient."""
+    prior = dict(cx.execute("SELECT item_key, receipt FROM email_acceptances "
+                            "WHERE recipient_key=?", (recipient,)))
+    if any(key in prior and prior[key] is None for key in keys):
+        return None, prior
+    fresh = [key for key in keys if key not in prior]
+    cx.executemany("INSERT INTO email_acceptances(recipient_key,item_key) VALUES (?,?)",
+                   [(recipient, key) for key in fresh])
+    return fresh, prior
 
 
 def _finish(cx, recipient, keys, proof, accepted):
@@ -105,7 +103,7 @@ def adopt_history(store, repo, repo_id):
                     continue
                 digest, reuse = _items(run, record, digest_model.build_review_model(run))
                 for address in addresses:
-                    key = scope.revision([repo_id, row["pr"], record["sender"], address])
+                    key = _recipient_key(repo_id, row["pr"], record["sender"], address)
                     proofs.extend((key, item, json.dumps({"parsed": True, "succeeded": 1,
                                   "failed": 0, "legacy": True})) for item in [*digest, *reuse])
                 imported += 1
@@ -150,29 +148,29 @@ def deliver(state, run, ident, record, send, accepted, context, model, existing,
                     or not scope.permits(state, repo, "email", recipients=recipients, sender=sender)
                     or scope.grant(state, repo) != expected):
                 raise ValueError("Cannot verify current PR or email consent")
-            recipient = scope.revision([expected[1], pr, sender, address])
-            fresh, seen = _claim(store.cx, recipient, keys)
-            if fresh is None:
-                receipts.append({"parsed": False, "error": "Email acceptance unknown. Reconcile with SMTP2GO."})
-                continue
-            if not fresh:
-                proof = json.loads(seen[keys[0]])
-                receipts.append({**proof, "previously_accepted": True})
-                continue
-            text, html = record["body"], record["html_body"]
-            exclude = {v for k, v in reuse.items() if k in seen}
-            if exclude:
-                filtered = digest_model.build_review_model(run, context, exclude_reuse=exclude)
-                text, html = digest_model.render_text(filtered), digest_model.render_html(filtered)
-                save_variant(address, text, html)
-            if address in prior:
-                proof = prior[address]
-            else:
-                if (scope.grant(state, repo) != expected or not scope.permits(
-                        state, repo, "email", recipients=recipients, sender=sender)):
-                    _finish(store.cx, recipient, fresh,
-                            {"parsed": True, "failed": 1, "succeeded": 0}, accepted)
+            recipient = _recipient_key(expected[1], pr, sender, address)
+            # Roll back unsent claims on any local failure. Commit before SMTP
+            # so a crash during submission leaves a durable hold.
+            with store.atomic():
+                fresh, seen = _claim(store.cx, recipient, keys)
+                if fresh is None:
+                    receipts.append({"parsed": False, "error": "Email acceptance unknown. Reconcile with SMTP2GO."})
+                    continue
+                if not fresh:
+                    proof = json.loads(seen[keys[0]])
+                    receipts.append({**proof, "previously_accepted": True})
+                    continue
+                text, html = record["body"], record["html_body"]
+                exclude = {v for k, v in reuse.items() if k in seen}
+                if exclude:
+                    filtered = digest_model.build_review_model(run, context, exclude_reuse=exclude)
+                    text, html = digest_model.render_text(filtered), digest_model.render_html(filtered)
+                    save_variant(address, text, html)
+                if scope.grant(state, repo) != expected or not scope.permits(
+                        state, repo, "email", recipients=recipients, sender=sender):
                     raise ValueError("Email permission changed")
+            proof = prior.get(address)
+            if proof is None:
                 proof = _submit(send, address, record["subject"], text, html)
             _finish(store.cx, recipient, fresh, proof, accepted)
             receipts.append(proof)

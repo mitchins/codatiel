@@ -87,8 +87,8 @@ check Settings for pauses. Then grant only the desired channels per repository.
 
 The current list comes from the last complete scan. Check its time and
 coverage warnings. A blocked, queued or deferred PR can also have a stale
-review. Compare the current and last completed commit links. A change to the
-target branch alone leaves the old review stale until another PR commit or
+review. Compare the current and last completed commit links. A push to the
+same target branch leaves the old review stale until another PR commit or
 manual review. An inconclusive result stays labelled inconclusive.
 
 Compose allocates the project ceiling between DEV and TEST. By default,
@@ -114,14 +114,19 @@ docker compose start worker
 A lost connection after a paid review leaves a saved result awaiting
 verification. The next scan can finish the same revision without another
 model call. A changed base leaves the original range in history as
-stale and suppresses publication. A changed repository or consent
-invalidates the pending result. A crash without a saved result requires checking spend before
-an explicit retry of the interrupted head.
+stale and suppresses publication. If a PR switches branches during recovery
+and the base SHA changes, the next scan schedules a full review under the
+usual consent and spending limits. When branch names are unavailable, a
+changed base SHA during recovery also triggers this check. A moving target
+during a budget hold retains the same retry limit. A changed repository or
+consent invalidates the pending result. After a crash without a saved result,
+check spend before an explicit retry of the interrupted head.
 
 For uncertain delivery, inspect the provider receipts first. Do not repeat
 a paid review to send a digest. The worker records acceptances by recipient
 in the event database. Retrying from a different run directory for the
-same commit skips confirmed recipients. An uncertain transport outcome
+same commit skips confirmed recipients. A failure preparing a recipient’s
+message before submission leaves it eligible for retry. An uncertain transport outcome
 holds that delivery for reconciliation, even across restarts. No local
 receipt can prove what happened during a crash between a remote acceptance
 and the local write.

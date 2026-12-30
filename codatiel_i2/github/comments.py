@@ -198,6 +198,7 @@ def get_pr_live(repo: str, pr: int,
     except AttributeError:
         raise RuntimeError("gh PR response malformed")
     return {"head_sha": head, "base_sha": base,
+            "base_ref": (payload.get("base") or {}).get("ref"),
             "repo_id": ((payload.get("base") or {}).get("repo") or {}).get("id"),
             "state": str(payload.get("state") or ""),
             "merged": bool(payload.get("merged")),
