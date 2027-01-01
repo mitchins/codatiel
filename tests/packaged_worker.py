@@ -37,11 +37,11 @@ class PackagedDashboard(unittest.TestCase):
             with TestClient(create_app(state), base_url="http://localhost") as client:
                 page = client.get("/repos")
         self.assertEqual(page.status_code, 200)
-        for attr, size in (("href", 16), ("src", 72)):
-            match = re.search(fr'{attr}="data:image/svg\+xml,([^"]+)"', page.text)
-            self.assertIsNotNone(match, attr)
-            svg = ET.fromstring(urllib.parse.unquote(match[1]))
-            self.assertEqual(svg.get("viewBox"), f"0 0 {size} {size}")
+        self.assertIn('viewBox="0 0 72 72"', page.text)
+        icon = re.search(r'href="data:image/svg\+xml,([^"]+)"', page.text)
+        self.assertIsNotNone(icon)
+        svg = ET.fromstring(urllib.parse.unquote(icon[1]))
+        self.assertEqual(svg.get("viewBox"), "0 0 16 16")
 
 
 class PackagedWorker(unittest.TestCase):

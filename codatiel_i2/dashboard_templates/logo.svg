@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72" width="256" height="256" role="img" aria-labelledby="title">
-  <title id="title">Codatiel</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72" width="256" height="256" role="img" aria-label="Codatiel">
+  <!-- Standalone colours only. Inline, inherit the dashboard wordmark colours. -->
   <style>
-    :root { color: #10373a; --cheek: #de550b; }
-    @media (prefers-color-scheme: dark) { :root { color: #e8f5f1; --cheek: #ff8c47; } }
-    @media (max-width: 36px) { .eye { fill-rule: nonzero; } }
-    @media (forced-colors: active) { :root { color: CanvasText; --cheek: CanvasText; } }
+    svg:root { color: #10373a; --cheek: #de550b; }
+    @media (prefers-color-scheme: dark) { svg:root { color: #e8f5f1; --cheek: #ff8c47; } }
+    @media (max-width: 36px) { svg:root .eye { fill-rule: nonzero; } }
+    @media (forced-colors: active) { svg:root { color: CanvasText; --cheek: CanvasText; } }
   </style>
   <g fill="currentColor">
     <path d="M48 25C38 14.8 20.7 21.2 19.5 36.5Q18.5 50.5 13.5 59C29 58.5 41.2 54.8 48 47.8C51.2 44.5 56 49.3 52.8 52.6C44 62.1 27.7 67 6.2 67C3 67 1.7 63.9 3.5 61.2Q10.5 50.6 12 36C13.8 14.7 38.6 6.2 52.6 20.4C55.7 23.5 51.1 28.1 48 25Z"/>

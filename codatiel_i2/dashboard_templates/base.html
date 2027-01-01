@@ -23,8 +23,7 @@ border-radius:.6em;font-size:.85em;background:#eee}
 {% include "theme.css" %}
 </style></head><body>
 <a href="#content" class="skip">Skip to main content</a>
-{% set logo %}{% include "logo.svg" %}{% endset %}
-<header><strong class="wordmark"><img src="data:image/svg+xml,{{ logo|urlencode }}" alt="" width="28" height="28">Codatiel</strong>
+<header><strong class="wordmark"><span aria-hidden="true">{% include "logo.svg" %}</span>Codatiel</strong>
 <nav aria-label="Main">{% for label, href in nav %}<a href="{{ href }}"{% if label==title %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav></header>
 <main id="content">
 <h1>{{ title }}</h1>

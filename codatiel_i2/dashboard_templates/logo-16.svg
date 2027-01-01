@@ -1,10 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-labelledby="title">
   <title id="title">Codatiel</title>
   <style>
-    :root { color: #10373a; --cheek: #de550b; }
-    @media (prefers-color-scheme: dark) { :root { color: #e8f5f1; --cheek: #ff8c47; } }
-    @media (forced-colors: active) { :root { color: CanvasText; --cheek: CanvasText; } }
+    :root { color: #10373a; --cheek: #de550b; --tile: #f6f9f9; }
+    @media (prefers-color-scheme: dark) { :root { color: #e8f5f1; --cheek: #ff8c47; --tile: #121a1e; } }
+    @media (forced-colors: active) { :root { color: CanvasText; --cheek: CanvasText; --tile: Canvas; } }
   </style>
+  <rect width="16" height="16" rx="3" fill="var(--tile)"/>
   <g fill="currentColor">
     <path d="M10 5.8C8 3.8 4.8 5.2 4.6 8.3Q4.4 11 3.3 13C6.2 12.8 8.8 12 10.1 10.4C10.9 9.5 12.3 10.7 11.5 11.6Q8.7 15 1.3 15Q.1 15 .7 13.7Q2.2 11.3 2.6 8C3 3.3 8.6 1.4 11.3 4.5C12.1 5.3 10.8 6.6 10 5.8Z"/>
     <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M5.8 3.55Q4.25 2.8 3.15 1.3M9.1 3.7Q7.55 2.8 6.7 1.4M12.95 6.75 14.8 8 12.95 9.25"/>
