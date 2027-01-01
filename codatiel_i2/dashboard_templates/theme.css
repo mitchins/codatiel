@@ -8,7 +8,11 @@ body{font:1rem/1.55 system-ui,sans-serif;max-width:68rem;margin:auto;color:var(-
 header,.bar,nav,.wordmark,.repo label,.modes label,.consent{display:flex;align-items:center;gap:.75rem}
 header,.bar{justify-content:space-between;flex-wrap:wrap}
 header{padding:.9rem 0;border-bottom:1px solid var(--border)}
-.wordmark{font-size:1.2rem;color:var(--green);gap:.45rem}
+.wordmark{font-size:1.2rem;color:#10373a;--cheek:#de550b;gap:.45rem}
+.wordmark svg{display:block;width:28px;height:28px}
+.wordmark .eye{fill-rule:nonzero}
+@media(prefers-color-scheme:dark){.wordmark{color:#e8f5f1;--cheek:#ff8c47}}
+@media(forced-colors:active){.wordmark{color:CanvasText;--cheek:CanvasText}}
 nav{flex-wrap:wrap;gap:.15rem .75rem}
 nav a,.skip,button,summary,input[type=submit]{display:inline-flex;align-items:center;min-height:44px}
 nav a{margin:0;color:var(--sub);text-decoration:none;padding:.2rem}

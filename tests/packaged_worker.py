@@ -8,10 +8,13 @@ This is not a qualification of any reviewer or provider.
 import copy
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +25,23 @@ from codatiel_i2.github import ack, comments
 REPO = "finch/mobile"
 INVENTORY = [{"key": "1:10", "name": "finch", "all_access": True,
               "repos": [{"name": REPO, "id": 42, "private": True}]}]
+
+
+class PackagedDashboard(unittest.TestCase):
+    def test_header_and_favicon_render_without_a_source_checkout(self):
+        from fastapi.testclient import TestClient
+
+        from codatiel_i2.dashboard_app import create_app
+
+        with tempfile.TemporaryDirectory() as state:
+            with TestClient(create_app(state), base_url="http://localhost") as client:
+                page = client.get("/repos")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('viewBox="0 0 72 72"', page.text)
+        icon = re.search(r'href="data:image/svg\+xml,([^"]+)"', page.text)
+        self.assertIsNotNone(icon)
+        svg = ET.fromstring(urllib.parse.unquote(icon[1]))
+        self.assertEqual(svg.get("viewBox"), "0 0 16 16")
 
 
 class PackagedWorker(unittest.TestCase):

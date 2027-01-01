@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 244 72" width="488" height="144" role="img" aria-labelledby="title">
+  <title id="title">Codatiel</title>
+  <style>
+    :root { color: #10373a; --cheek: #de550b; }
+    @media (prefers-color-scheme: dark) { :root { color: #e8f5f1; --cheek: #ff8c47; } }
+    @media (max-width: 122px) { .eye { fill-rule: nonzero; } }
+    @media (forced-colors: active) { :root { color: CanvasText; --cheek: CanvasText; } }
+  </style>
+  <g fill="currentColor">
+    <path d="M48 25C38 14.8 20.7 21.2 19.5 36.5Q18.5 50.5 13.5 59C29 58.5 41.2 54.8 48 47.8C51.2 44.5 56 49.3 52.8 52.6C44 62.1 27.7 67 6.2 67C3 67 1.7 63.9 3.5 61.2Q10.5 50.6 12 36C13.8 14.7 38.6 6.2 52.6 20.4C55.7 23.5 51.1 28.1 48 25Z"/>
+    <path fill="none" stroke="currentColor" stroke-width="6.6" stroke-linecap="round" stroke-linejoin="round" d="M26.5 16Q19.5 12.5 14 5.5M41 16.8Q34 13 30 6M56.5 31Q61 32 65.5 36L56.5 42"/>
+    <path class="eye" fill-rule="evenodd" d="M35.2 30.8a4.8 4.8 0 1 0 9.6 0 4.8 4.8 0 1 0-9.6 0ZM40.35 29.3a1.35 1.35 0 1 0 2.7 0 1.35 1.35 0 1 0-2.7 0Z"/>
+    <circle class="cheek" cx="30" cy="42" r="7" fill="var(--cheek, currentColor)"/>
+  </g>
+  <g transform="translate(11 -4)">
+    <g fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M88.5 31.5 A12 12 0 1 0 88.5 48.5 M114 44 A8 8 0 1 0 98 44 A8 8 0 1 0 114 44 M138 44 A8 8 0 1 0 122 44 A8 8 0 1 0 138 44 M138 28 V52 M162 44 A8 8 0 1 0 146 44 A8 8 0 1 0 162 44 M162 36 V52 M175 28 V52 M170 36 H181 M189 36 V52 M197 44 H213 A8 8 0 1 0 210.66 49.66 M221 28 V52"/>
+    </g>
+    <circle cx="189" cy="28.5" r="2.2" fill="currentColor"/>
+  </g>
+</svg>

@@ -1,4 +1,4 @@
-# Codatiel I2
+# <img src="docs/assets/logo/logo-badge.svg" alt="" width="40" height="40" align="absmiddle"> Codatiel I2
 
 Codatiel reviews GitHub pull requests. Its OpenAI Agents SDK worker investigates
 pinned revisions with source tools and validates cited evidence. Findings are

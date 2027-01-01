@@ -190,6 +190,10 @@ def test_dashboard_keyboard_and_reflow(state, monkeypatch, tmp_path):
             failures = []
             page.on("pageerror", lambda err: failures.append(str(err)))
             page.goto(f"http://127.0.0.1:{port}/")
+            wordmark = page.locator("header .wordmark")
+            assert wordmark.inner_text() == "Codatiel"
+            bird = wordmark.locator('[aria-hidden="true"] svg')
+            assert bird.is_visible()
             none = page.get_by_role("radio", name="None", exact=False)
             assert none.is_checked()
             none.focus()
@@ -208,6 +212,10 @@ def test_dashboard_keyboard_and_reflow(state, monkeypatch, tmp_path):
             assert not scope.permits(state, "finch/mobile", "status")
             for scheme in ("light", "dark"):
                 page.emulate_media(color_scheme=scheme)
+                # External SVG images can stay dark when WebKit changes the page theme.
+                ink = bird.locator("path").first.evaluate("el => getComputedStyle(el).fill")
+                assert ink == wordmark.evaluate("el => getComputedStyle(el).color")
+                assert ink == {"light": "rgb(16, 55, 58)", "dark": "rgb(232, 245, 241)"}[scheme]
                 for width in (1100, 320):
                     page.set_viewport_size({"width": width, "height": 940})
                     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
