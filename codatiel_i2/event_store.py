@@ -26,6 +26,7 @@ import json
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,12 @@ _COMMIT = "COMMIT;"
 _ROLLBACK = "ROLLBACK;"
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS email_acceptances (
+    recipient_key TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    receipt TEXT,
+    PRIMARY KEY (recipient_key, item_key)
+);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -84,6 +91,21 @@ CREATE TABLE IF NOT EXISTS spend (
     key TEXT PRIMARY KEY,
     value REAL NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS reservations (
+    holder TEXT PRIMARY KEY,
+    repo TEXT NOT NULL DEFAULT '',
+    pr INTEGER NOT NULL DEFAULT 0,
+    head_sha TEXT NOT NULL DEFAULT '',
+    delivery_id TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    run_dir TEXT NOT NULL DEFAULT '',
+    amount_usd REAL NOT NULL DEFAULT 0,
+    proven_usd REAL,
+    held_unknown_usd REAL,
+    state TEXT NOT NULL DEFAULT 'open',
+    created_ts REAL NOT NULL DEFAULT 0,
+    closed_ts REAL
+);
 CREATE TABLE IF NOT EXISTS reviews (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     repo TEXT NOT NULL,
@@ -103,6 +125,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     finished_ts REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_reviews_repo_pr ON reviews(repo, pr);
+CREATE INDEX IF NOT EXISTS idx_deliveries_repo_pr_head
+    ON deliveries(repo, pr, head_sha);
 CREATE TABLE IF NOT EXISTS publications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     repo TEXT NOT NULL,
@@ -131,6 +155,33 @@ CREATE TABLE IF NOT EXISTS finding_deliveries (
 
 class StoreError(RuntimeError):
     """Any persistence problem: caller must refuse/stop, never default."""
+
+
+_DELIVERY_KEYS = ("delivery_id", "received_ts", "event_type", "action",
+                  "repo", "pr", "head_sha", "decision", "reason",
+                  "cost_usd", "detail")
+
+_DELIVERY_COLS = ("SELECT delivery_id, received_ts, event_type,"
+                  " action, repo, pr, head_sha, decision, reason,"
+                  " cost_usd, detail")
+
+
+def _delivery_row(row: Any) -> dict | None:
+    """Delivery row tuple to dict; None stays None."""
+    if not row:
+        return None
+    return dict(zip(_DELIVERY_KEYS, row))
+
+
+def _delivery_select(cx: Any, where: str, params: tuple,
+                     err: str) -> dict | None:
+    """One delivery row by filter; None when absent. Raises StoreError."""
+    try:
+        row = cx.execute(_DELIVERY_COLS + " FROM deliveries WHERE "
+                         + where, params).fetchone()
+    except Exception as exc:
+        raise StoreError(f"{err}: {exc}")
+    return _delivery_row(row)
 
 
 class Store:
@@ -208,20 +259,55 @@ class Store:
 
     # -- deliveries (replay detection) ----------------------------------
     def delivery_get(self, delivery_id: str) -> dict | None:
-        try:
-            row = self.cx.execute(
-                "SELECT delivery_id, received_ts, event_type, action, repo,"
-                " pr, head_sha, decision, reason, cost_usd, detail"
-                " FROM deliveries WHERE delivery_id=?",
-                (delivery_id,)).fetchone()
-        except Exception as exc:
-            raise StoreError(f"delivery read failed: {exc}")
-        if not row:
+        return _delivery_select(
+            self.cx, "delivery_id=?", (delivery_id,),
+            "delivery read failed")
+
+    @contextmanager
+    def atomic(self):
+        """Compose checkpoint, history and delivery writes on this connection."""
+        if self.cx.in_transaction:
+            yield
+            return
+        with self.cx:
+            self.cx.execute(_BEGIN)
+            yield
+
+    def pending_work(self, repo, pr, head):
+        """Only an already-paid result can be recovered without a new reservation."""
+        if not pr or not head:
             return None
-        keys = ("delivery_id", "received_ts", "event_type", "action",
-                "repo", "pr", "head_sha", "decision", "reason",
-                "cost_usd", "detail")
-        return dict(zip(keys, row))
+        return self.pending_publication(repo, pr, head) or self.pending_verification(repo, pr, head)
+
+    def pending_publication(self, repo, pr, head):
+        return _delivery_select(
+            self.cx, "repo=? AND pr=? AND head_sha=? AND decision='completed'"
+            " AND json_extract(detail,'$.publication_pending') IS NOT NULL"
+            " ORDER BY rowid DESC LIMIT 1", (repo, pr, head), "publication read failed")
+
+    def pending_verification(self, repo, pr, head):
+        return _delivery_select(
+            self.cx, "repo=? AND pr=? AND head_sha=? AND decision='skipped:verification_pending'"
+            " ORDER BY rowid DESC LIMIT 1", (repo, pr, head), "pending verification read failed")
+
+    def delivery_get_completed(self, repo: str, pr: int,
+                               head_sha: str) -> dict | None:
+        """Latest completed delivery for (repo, PR, head), if any.
+
+        Supports acknowledgement repair when the completed outcome
+        lives under a different delivery ID than the gated event.
+        ``head_sha`` may be a short prefix: history entries render
+        short SHAs, and hex prefixes are effectively unique.
+        Replay-wrapped completions count: delivery_mark_replay keeps
+        the original decision and detail (run_id) on the row.
+        """
+        return _delivery_select(
+            self.cx, "repo=? AND pr=? AND head_sha LIKE ?"
+            " AND (decision='completed' OR (decision='skipped:replay'"
+            " AND json_extract(detail, '$.original_decision')"
+            "='completed')) ORDER BY rowid DESC LIMIT 1",
+            (repo, int(pr), head_sha + "%"),
+            "completed delivery read failed")
 
     def delivery_record(self, *, delivery_id: str, event_type: str,
                         action: str, repo: str, pr: int, head_sha: str,
@@ -277,38 +363,38 @@ class Store:
         """
         ts = time.time() if now is None else now
         try:
-            self.cx.execute(_BEGIN)
-            if detail is not None:
-                cur = self.cx.execute(
-                    "SELECT detail FROM deliveries WHERE delivery_id=?",
-                    (delivery_id,)).fetchone()
-                try:
-                    existing = json.loads((cur[0] if cur else None) or "{}")
-                except Exception:
-                    existing = {}
-                # Preserve original_* if already present
-                merged = dict(existing)
-                for k, v in (detail or {}).items():
-                    if k not in merged or not k.startswith("original_"):
-                        merged[k] = v
-                self.cx.execute(
-                    "UPDATE deliveries SET decision=?, reason=?, cost_usd=?,"
-                    " finished_ts=?, detail=? "
-                    "WHERE delivery_id=? AND decision='in_progress'",
-                    (decision, reason, cost_usd, ts,
-                     json.dumps(merged, sort_keys=True), delivery_id))
-            else:
-                self.cx.execute(
-                    "UPDATE deliveries SET decision=?, reason=?, cost_usd=?,"
-                    " finished_ts=? "
-                    "WHERE delivery_id=? AND decision='in_progress'",
-                    (decision, reason, cost_usd, ts, delivery_id))
-            self.cx.execute(_COMMIT)
+            with self.atomic():
+                if detail is not None:
+                    cur = self.cx.execute(
+                        "SELECT detail FROM deliveries WHERE delivery_id=?",
+                        (delivery_id,)).fetchone()
+                    try:
+                        existing = json.loads((cur[0] if cur else None) or "{}")
+                    except Exception:
+                        existing = {}
+                    # Preserve original_* if already present
+                    merged = dict(existing)
+                    if decision == "completed":
+                        merged.pop("pending", None)
+                        merged.pop("publication_pending", None)
+                    for k, v in (detail or {}).items():
+                        if k not in merged or not k.startswith("original_"):
+                            merged[k] = v
+                    self.cx.execute(
+                        "UPDATE deliveries SET decision=?, reason=?, cost_usd=?,"
+                        " finished_ts=?, detail=? "
+                        "WHERE delivery_id=? AND (decision='in_progress' OR "
+                        "(?='completed' AND (decision='skipped:verification_pending' OR "
+                        "(decision='completed' AND json_extract(detail,'$.publication_pending') IS NOT NULL))))",
+                        (decision, reason, cost_usd, ts,
+                         json.dumps(merged, sort_keys=True), delivery_id, decision))
+                else:
+                    self.cx.execute(
+                        "UPDATE deliveries SET decision=?, reason=?, cost_usd=?,"
+                        " finished_ts=? "
+                        "WHERE delivery_id=? AND decision='in_progress'",
+                        (decision, reason, cost_usd, ts, delivery_id))
         except Exception as exc:
-            try:
-                self.cx.execute(_ROLLBACK)
-            except Exception:
-                pass
             raise StoreError(f"delivery update failed: {exc}")
 
     def delivery_update_detail(self, delivery_id: str,
@@ -388,24 +474,23 @@ class Store:
 
     def delivery_reopen_draft(self, delivery_id: str,
                               now: float | None = None) -> dict:
-        """Supersede a deferred skipped:draft row for a readiness rerun.
-
-        Narrow escape from replay protection: only a terminal
-        skipped:draft decision (or a skipped:replay wrapper preserving
-        it as the original decision) may be reclaimed to in_progress.
-        Every other decision is left untouched and the row returned.
+        """Reclaim a zero-cost draft or permission deferral after eligibility
+        returns. Unwrap replays atomically. An empty result lost the race.
         """
         ts = time.time() if now is None else now
         try:
             self.cx.execute(_BEGIN)
-            self.cx.execute(
+            updated = self.cx.execute(
                 "UPDATE deliveries SET decision='in_progress',"
-                " reason='readiness transition re-claimed from draft"
-                " deferral', cost_usd=NULL, received_ts=?"
-                " WHERE delivery_id=? AND (decision='skipped:draft'"
-                " OR decision='skipped:replay')",
+                " reason='Eligibility restored', cost_usd=NULL, received_ts=?"
+                " WHERE delivery_id=? AND COALESCE(cost_usd,0)=0 AND"
+                " (CASE WHEN decision='skipped:replay' THEN"
+                " json_extract(detail,'$.original_decision') ELSE decision END)"
+                " IN ('skipped:draft','skipped:paused','skipped:not-allowlisted','skipped:unverified','queued')",
                 (ts, delivery_id))
             self.cx.execute(_COMMIT)
+            if not updated.rowcount:
+                return {}
         except Exception as exc:
             try:
                 self.cx.execute(_ROLLBACK)
@@ -541,7 +626,8 @@ class Store:
             raise StoreError(f"checkpoint write failed: {exc}")
 
     def claim_for_review(self, repo: str, pr: int, *, base: str,
-                          head: str, now: float | None = None) -> str:
+                          head: str, now: float | None = None,
+                          target_base: str | None = None) -> str:
         """Atomic per-PR claim: 'claimed' | 'queued' | 'already'.
 
         - no in_progress row -> set in_progress (caller owns the review).
@@ -579,7 +665,7 @@ class Store:
                 self.cx.execute(
                     "UPDATE checkpoints SET queued_base=?, queued_head=?,"
                     " updated_ts=? WHERE repo=? AND pr=?",
-                    (base, head, ts, repo, pr))
+                    (target_base or base, head, ts, repo, pr))
                 self.cx.execute(_COMMIT)
                 return "queued"
             if status == "in_progress":
@@ -628,86 +714,48 @@ class Store:
         """
         ts = time.time() if now is None else now
         try:
-            self.cx.execute(_BEGIN)
-            if claim_base is not None or claim_head is not None or claim_run is not None:
-                if claim_run is not None:
-                    changed = self.cx.execute(
-                        "UPDATE checkpoints SET status='reviewed',"
-                        " last_reviewed_base=?, last_reviewed_head=?,"
-                        " reviewed_diff_sha=?, reviewed_files=?,"
-                        " terra_findings=?, luna_added=?, last_cost_usd=?,"
-                        " cost_unknown=?, last_run_dir=?, last_result=?,"
-                        " in_progress_base='', in_progress_head='',"
-                        " in_progress_run='', updated_ts=? "
-                        "WHERE repo=? AND pr=? AND status='in_progress' "
-                        "AND in_progress_base=? AND in_progress_head=? "
-                        "AND in_progress_run=?",
-                        (base, head, diff_sha, files, terra_findings,
-                         luna_added, cost_usd, 1 if cost_unknown else 0,
-                         run_dir, result, ts, repo, pr,
-                         claim_base if claim_base is not None else base,
-                         claim_head if claim_head is not None else head,
-                         claim_run)
-                        ).rowcount
+            with self.atomic():
+                where = " WHERE repo=? AND pr=?"
+                args = [repo, pr]
+                if any(v is not None for v in (claim_base, claim_head, claim_run)):
+                    where += " AND status='in_progress' AND in_progress_base=? AND in_progress_head=?"
+                    args.extend([claim_base or base, claim_head or head])
+                    if claim_run is not None:
+                        where += " AND in_progress_run=?"
+                        args.append(claim_run)
+                if result == "inconclusive":
+                    # The attempt belongs in history, never in the coverage cursor.
+                    fields = "status='inconclusive',"
+                    values = []
                 else:
-                    changed = self.cx.execute(
-                        "UPDATE checkpoints SET status='reviewed',"
-                        " last_reviewed_base=?, last_reviewed_head=?,"
-                        " reviewed_diff_sha=?, reviewed_files=?,"
-                        " terra_findings=?, luna_added=?, last_cost_usd=?,"
-                        " cost_unknown=?, last_run_dir=?, last_result=?,"
-                        " in_progress_base='', in_progress_head='',"
-                        " in_progress_run='', updated_ts=? "
-                        "WHERE repo=? AND pr=? AND status='in_progress' "
-                        "AND in_progress_base=? AND in_progress_head=?",
-                        (base, head, diff_sha, files, terra_findings,
-                         luna_added, cost_usd, 1 if cost_unknown else 0,
-                         run_dir, result, ts, repo, pr,
-                         claim_base if claim_base is not None else base,
-                         claim_head if claim_head is not None else head)
-                        ).rowcount
+                    fields = ("status='reviewed', last_reviewed_base=?, last_reviewed_head=?,"
+                              " reviewed_diff_sha=?, reviewed_files=?, terra_findings=?, luna_added=?,")
+                    values = [base, head, diff_sha, files, terra_findings, luna_added]
+                changed = self.cx.execute(
+                    "UPDATE checkpoints SET " + fields +
+                    " last_cost_usd=?, cost_unknown=?, last_run_dir=?, last_result=?,"
+                    " in_progress_base='', in_progress_head='', in_progress_run='', updated_ts=?"
+                    + where, (*values, cost_usd, int(cost_unknown), run_dir, result, ts, *args)
+                ).rowcount
                 if not changed:
-                    self.cx.execute(_COMMIT)
                     return {"queued": None, "sealed": False}
-            else:
-                self.cx.execute(
-                    "UPDATE checkpoints SET status='reviewed',"
-                    " last_reviewed_base=?, last_reviewed_head=?,"
-                    " reviewed_diff_sha=?, reviewed_files=?,"
-                    " terra_findings=?, luna_added=?, last_cost_usd=?,"
-                    " cost_unknown=?, last_run_dir=?, last_result=?,"
-                    " in_progress_base='', in_progress_head='',"
-                    " in_progress_run='', updated_ts=? "
-                    "WHERE repo=? AND pr=?",
-                    (base, head, diff_sha, files, terra_findings,
-                     luna_added, cost_usd, 1 if cost_unknown else 0,
-                     run_dir, result, ts, repo, pr))
-            row = self.cx.execute(
-                "SELECT queued_base, queued_head FROM checkpoints"
-                " WHERE repo=? AND pr=?", (repo, pr)).fetchone()
-            qb, qh = (row or ("", ""))
-            if qh and qh != head:
-                self.cx.execute(
-                    "UPDATE checkpoints SET queued_base='', queued_head='',"
-                    " updated_ts=? WHERE repo=? AND pr=?", (ts, repo, pr))
-                self.cx.execute(_COMMIT)
-                return {"queued": (qb, qh), "sealed": True}
-            if qh and qh == head:
-                # Queue entry already satisfied by this review (PROD-02:
-                # a stale queue row equalling the reviewed head must not
-                # survive to be drained backwards later). Drop it.
-                self.cx.execute(
-                    "UPDATE checkpoints SET queued_base='', queued_head='',"
-                    " updated_ts=? WHERE repo=? AND pr=?", (ts, repo, pr))
-                self.cx.execute(_COMMIT)
+                row = self.cx.execute(
+                    "SELECT queued_base, queued_head FROM checkpoints"
+                    " WHERE repo=? AND pr=?", (repo, pr)).fetchone()
+                qb, qh = (row or ("", ""))
+                if qh and qh != head:
+                    # Keep the follow-up durable until its own seal or a verified stale drop.
+                    return {"queued": (qb, qh), "sealed": True}
+                if qh and qh == head:
+                    # Queue entry already satisfied by this review (PROD-02:
+                    # a stale queue row equalling the reviewed head must not
+                    # survive to be drained backwards later). Drop it.
+                    self.cx.execute(
+                        "UPDATE checkpoints SET queued_base='', queued_head='',"
+                        " updated_ts=? WHERE repo=? AND pr=?", (ts, repo, pr))
+                    return {"queued": None, "sealed": True}
                 return {"queued": None, "sealed": True}
-            self.cx.execute(_COMMIT)
-            return {"queued": None, "sealed": True}
         except Exception as exc:
-            try:
-                self.cx.execute(_ROLLBACK)
-            except Exception:
-                pass
             raise StoreError(f"complete failed: {exc}")
 
     def mark_interrupted(self, repo: str, pr: int,
@@ -721,7 +769,6 @@ class Store:
             self.cx.execute(_BEGIN)
             self.cx.execute(
                 "UPDATE checkpoints SET status='interrupted', note=?,"
-                " in_progress_base='', in_progress_head='',"
                 " in_progress_run='', updated_ts=? "
                 "WHERE repo=? AND pr=? AND status='in_progress'",
                 (note, time.time(), repo, pr))
@@ -769,7 +816,7 @@ class Store:
                 self.cx.execute(_COMMIT)
                 return False
             if prior_status in ("reviewed", "draft", "deferred",
-                                "grandfathered", "failed", "interrupted"):
+                                "grandfathered", "failed", "interrupted", "inconclusive"):
                 status = prior_status
             else:
                 status = ("reviewed" if row[1] else "deferred")
@@ -860,22 +907,17 @@ class Store:
         import time as _t
         ts = _t.time() if now is None else now
         try:
-            self.cx.execute(_BEGIN)
-            cur = self.cx.execute(
-                "INSERT INTO reviews(repo, pr, kind, base_sha, head_sha,"
-                " diff_sha, files, pipeline, status, terra_findings,"
-                " luna_added, cost_usd, cost_unknown, run_dir,"
-                " finished_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (repo, pr, kind, base_sha, head_sha, diff_sha, files,
-                 pipeline, status, terra_findings, luna_added, cost_usd,
-                 1 if cost_unknown else 0, run_dir, ts))
-            rowid = cur.lastrowid
-            self.cx.execute(_COMMIT)
+            with self.atomic():
+                cur = self.cx.execute(
+                    "INSERT INTO reviews(repo, pr, kind, base_sha, head_sha,"
+                    " diff_sha, files, pipeline, status, terra_findings,"
+                    " luna_added, cost_usd, cost_unknown, run_dir,"
+                    " finished_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (repo, pr, kind, base_sha, head_sha, diff_sha, files,
+                     pipeline, status, terra_findings, luna_added, cost_usd,
+                     1 if cost_unknown else 0, run_dir, ts))
+                rowid = cur.lastrowid
         except Exception as exc:
-            try:
-                self.cx.execute(_ROLLBACK)
-            except Exception:
-                pass
             raise StoreError(f"review record failed: {exc}")
         return int(rowid or 0)
 
@@ -925,10 +967,26 @@ class Store:
             "unknown_holds": self.spend_get("unknown_holds") or 0.0,
         }
 
-    def reserve(self, amount: float) -> tuple[bool, dict[str, float]]:
-        """Hold a per-review reservation; False when it would breach."""
+    def reserve(self, amount: float, *, holder: str, repo: str,
+                pr: int, head_sha: str, delivery_id: str,
+                run_id: str = "", now: float | None = None) -> dict:
+        """Hold a per-review reservation attributed to its claim.
+
+        ``holder`` is the claim's generation token: every reservation
+        is attributable, and settle/recover consume each holder exactly
+        once. A duplicate holder is refused loudly (fail-closed).
+        """
+        if not holder:
+            raise StoreError("reserve requires a holder token")
+        ts = time.time() if now is None else now
         try:
             self.cx.execute(_BEGIN)
+            if self.cx.execute(
+                    "SELECT holder FROM reservations WHERE holder=?",
+                    (holder,)).fetchone():
+                raise StoreError(
+                    f"reservation {holder!r} already held; refusing "
+                    "double reserve")
             s = (self.cx.execute(
                 "SELECT value FROM spend WHERE key='settled_usd'"
             ).fetchone() or (0.0,))[0]
@@ -939,19 +997,41 @@ class Store:
                 "INSERT INTO spend(key, value) VALUES('reserved_usd', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (r + amount,))
+            self.cx.execute(
+                "INSERT INTO reservations(holder, repo, pr, head_sha,"
+                " delivery_id, run_id, amount_usd, state, created_ts)"
+                " VALUES(?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+                (holder, repo, int(pr), head_sha, delivery_id, run_id,
+                 float(amount), ts))
             self.cx.execute(_COMMIT)
         except Exception as exc:
             try:
                 self.cx.execute(_ROLLBACK)
             except Exception:
                 pass
+            if isinstance(exc, StoreError):
+                raise
             raise StoreError(f"reserve failed: {exc}")
-        return True, {"settled_usd": s, "reserved_usd": r + amount}
+        return {"settled_usd": s, "reserved_usd": r + amount}
 
-    def settle(self, reserved: float, actual: float | None) -> dict:
-        """Release a reservation; settle actuals (None = unknown: hold)."""
+    def settle(self, reserved: float, actual: float | None, *,
+               holder: str) -> dict:
+        """Release a reservation; settle actuals (None = unknown: hold).
+
+        The holder must be open: a second settle for the same claim is
+        refused instead of double-counting settled spend.
+        """
+        if not holder:
+            raise StoreError("settle requires a holder token")
         try:
             self.cx.execute(_BEGIN)
+            row = self.cx.execute(
+                "SELECT state FROM reservations WHERE holder=?",
+                (holder,)).fetchone()
+            if row is None or row[0] != "open":
+                raise StoreError(
+                    f"reservation {holder!r} is not open; refusing "
+                    "double settle")
             s = (self.cx.execute(
                 "SELECT value FROM spend WHERE key='settled_usd'"
             ).fetchone() or (0.0,))[0]
@@ -981,14 +1061,120 @@ class Store:
                 "INSERT INTO spend(key, value) VALUES('unknown_holds', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (u,))
+            self.cx.execute(
+                "UPDATE reservations SET state='settled',"
+                " proven_usd=?, held_unknown_usd=0, closed_ts=?"
+                " WHERE holder=?", (float(actual or 0.0), time.time(),
+                                    holder))
             self.cx.execute(_COMMIT)
         except Exception as exc:
             try:
                 self.cx.execute(_ROLLBACK)
             except Exception:
                 pass
+            if isinstance(exc, StoreError):
+                raise
             raise StoreError(f"settle failed: {exc}")
         return {"settled_usd": s, "reserved_usd": r,
+                "unknown_holds": u}
+
+    def reservations_open(self) -> list[dict]:
+        """All unsettled, unreleased reservations, oldest first."""
+        try:
+            rows = self.cx.execute(
+                "SELECT holder, repo, pr, head_sha, delivery_id, run_id,"
+                " amount_usd, created_ts FROM reservations"
+                " WHERE state='open' ORDER BY created_ts").fetchall()
+        except Exception as exc:
+            raise StoreError(f"reservations list failed: {exc}")
+        keys = ("holder", "repo", "pr", "head_sha", "delivery_id",
+                "run_id", "amount_usd", "created_ts")
+        return [dict(zip(keys, r)) for r in rows]
+
+    def reservations_consumed_run_dirs(self) -> set[str]:
+        """Run dirs already attributed by closed recoveries."""
+        try:
+            rows = self.cx.execute(
+                "SELECT run_dir FROM reservations WHERE state='recovered'"
+                " AND run_dir <> ''").fetchall()
+        except Exception as exc:
+            raise StoreError(f"reservations list failed: {exc}")
+        return {str(r[0]) for r in rows if r and r[0]}
+
+    def reservation_recover(self, holder: str, *, proven_usd: float,
+                            started: bool,
+                            run_dir: str = "") -> dict:
+        """Settle proven usage for an orphaned reservation, idempotently.
+
+        Proven spend settles exactly; when the run started, the
+        unproven remainder is preserved as an explicit unknown hold
+        (never silently recorded as $0). When it never started the
+        full hold releases with no hold. The holder closes in the same
+        transaction as its spend update, so a repeated recovery is a
+        no-op and settled spend is never rewritten or double-counted.
+        The attributing run dir is recorded, so a later recovery for
+        another holder never re-attributes the same run.
+        """
+        try:
+            self.cx.execute(_BEGIN)
+            row = self.cx.execute(
+                "SELECT amount_usd FROM reservations WHERE holder=?"
+                " AND state='open'", (holder,)).fetchone()
+            if row is None:
+                self.cx.execute(_COMMIT)
+                return {"recovered": False, "holder": holder}
+            amount = float(row[0])
+            proven = max(0.0, float(proven_usd or 0.0))
+            s = (self.cx.execute(
+                "SELECT value FROM spend WHERE key='settled_usd'"
+            ).fetchone() or (0.0,))[0]
+            r = (self.cx.execute(
+                "SELECT value FROM spend WHERE key='reserved_usd'"
+            ).fetchone() or (0.0,))[0]
+            u = (self.cx.execute(
+                "SELECT value FROM spend WHERE key='unknown_holds'"
+            ).fetchone() or (0.0,))[0]
+            if r < amount:
+                raise StoreError(
+                    f"reserve ledger {r} below holder {amount}; "
+                    "refusing to rewrite spend")
+            r -= amount
+            s += proven
+            held = 0.0
+            if started:
+                held = max(0.0, amount - proven)
+                if held > 0:
+                    s += held
+                    u += 1.0
+            self.cx.execute(
+                "INSERT INTO spend(key, value) VALUES('settled_usd', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (s,))
+            self.cx.execute(
+                "INSERT INTO spend(key, value) VALUES('reserved_usd', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (r,))
+            self.cx.execute(
+                "INSERT INTO spend(key, value) VALUES('unknown_holds', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (u,))
+            self.cx.execute(
+                "UPDATE reservations SET state='recovered',"
+                " proven_usd=?, held_unknown_usd=?, run_dir=?,"
+                " closed_ts=? WHERE holder=? AND state='open'",
+                (proven, held, run_dir, time.time(), holder))
+            self.cx.execute(_COMMIT)
+        except Exception as exc:
+            try:
+                self.cx.execute(_ROLLBACK)
+            except Exception:
+                pass
+            if isinstance(exc, StoreError):
+                raise
+            raise StoreError(f"reservation recovery failed: {exc}")
+        return {"recovered": True, "holder": holder, "proven_usd": proven,
+                "held_unknown_usd": held,
+                "settled_usd": s, "reserved_usd": r,
                 "unknown_holds": u}
 
     # -- publications (GitHub comment record; PROD-01 Track A) ---------------

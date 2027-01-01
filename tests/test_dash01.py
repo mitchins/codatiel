@@ -157,8 +157,8 @@ def _get(port: int, path: str) -> tuple[int, str]:
 # -- merge-authorized corrections: failing-first regressions ---------------
 
 
-def test_settings_prefill_uses_active_environment(tmp_path, monkeypatch):
-    """The editable repo list comes from the served environment only."""
+def test_no_implicit_selection_from_active_environment(tmp_path, monkeypatch):
+    """No environment may silently opt repositories into reviews."""
     from codatiel_i2 import event_store as _S
     dev_state = tmp_path / "devstate"
     dev_state.mkdir()
@@ -174,8 +174,8 @@ def test_settings_prefill_uses_active_environment(tmp_path, monkeypatch):
         {}, _env_dict(), repo_key=DA._active_repo_key(dev_state))
     test_vals = DA._settings_form_values(
         {}, _env_dict(), repo_key=DA._active_repo_key(test_state))
-    assert dev_vals["repos"].split() == ["o/dev"], dev_vals
-    assert test_vals["repos"].split() == ["o/test"], test_vals
+    assert dev_vals["repos"].split() == [], dev_vals
+    assert test_vals["repos"].split() == [], test_vals
 
 
 def _env_dict():
@@ -366,20 +366,19 @@ def test_settings_error_keeps_submitted_values(tmp_path):
         assert 'value="-3"' in body, body
         assert "o/s=off" in body
         # Unchecked boxes stay unchecked from the submission.
-        assert body.count("checked") == 0, body
+        assert body.count(" checked>") == 0, body
     finally:
         server.should_exit = True
         thread.join(timeout=10)
 
 
-def test_settings_form_includes_both_env_repo_lists(monkeypatch):
-    """DEV + TEST env repos must both appear when no file overrides."""
+def test_settings_form_does_not_merge_environments(monkeypatch):
+    """The form must start empty before consent."""
     env = {"CODATIEL_DEV_REPOS": {"value": "o/dev", "display": "o/dev"},
            "CODATIEL_TEST_REPOS": {"value": "o/test",
                                    "display": "o/test"}}
     vals = DA._settings_form_values({}, env)
-    assert "o/dev" in vals["repos"]
-    assert "o/test" in vals["repos"], vals
+    assert vals["repos"] == ""
 
 
 def test_generated_totals_flag_unreadable_runs(rich_state):
@@ -459,12 +458,12 @@ def test_review_state_never_calls_budget_blocked_completed():
                            "skipped:stale_superseded") == "stale_superseded"
     assert DD.review_state("failed") == "failed"
     assert DD.review_state("needs_attention:interrupted") == "failed"
-    assert DD.review_state("queued") == "running"
+    assert DD.review_state("queued") == "queued"
     # A replay inherits the head's true state (the raw decision column
     # still shows skipped:replay): replay-of-completed is completed.
     assert DD.review_state("skipped:replay", "completed") == "completed"
     assert DD.review_state("skipped:replay", "failed") == "failed"
-    assert DD.review_state("skipped:draft") == "skipped_replayed"
+    assert DD.review_state("skipped:draft") == "deferred"
     assert DD.review_state("mystery-decision") == "skipped_replayed"
 
 
@@ -498,11 +497,9 @@ def test_overview_reconciles_with_sqlite(rich_state):
     assert data["decisions"]["skipped:ceiling"] == 1
     assert data["reviews"]["completed"] == 2
     assert data["reviews"]["failed"] == 1
-    blocked = data["budget_blocked"]
-    assert len(blocked) == 1 and blocked[0]["decision"] == \
-        "skipped:ceiling"
-    assert all(b["decision"] != "completed" for b in blocked)
-    assert len(data["stale"]) == 1
+    # Without a current scan, historical events must never populate the queue.
+    assert not data["budget_blocked"] and not data["stale"]
+    assert data["coverage_warning"]
     assert data["efficiency"]["pairs_reused"] == 9
     assert data["efficiency"]["cache_hit_pct"] == pytest.approx(75.0)
     assert data["efficiency"]["avoided_usd"] is None
@@ -585,8 +582,8 @@ def test_repos_queue_and_filters(rich_state):
     assert data["available"]
     by_repo = {r["repo"]: r for r in data["repos"]}
     assert REPO_A in by_repo
-    assert by_repo[REPO_A]["queue_by_state"].get("budget_blocked") == 1
-    assert by_repo[REPO_A]["queue_by_state"].get("completed") == 1
+    assert by_repo[REPO_A]["queue_by_state"] == {}
+    assert data["coverage_warning"]
     assert by_repo[REPO_A]["tracked_prs"] == [1, 3]
     server, thread, port = _serve(rich_state)
     try:

@@ -7,9 +7,15 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import urllib.error
 import urllib.request
 
 API_URL = "https://api.smtp2go.com/v3/email/send"
+
+
+class NotSubmitted(RuntimeError):
+    """Provider acceptance is excluded. Retrying is safe."""
 
 
 def load_key() -> str:
@@ -20,7 +26,7 @@ def load_key() -> str:
     """
     key = (os.environ.get("SMTP2GO_API_KEY") or "").strip()
     if not key:
-        raise RuntimeError("SMTP2GO_API_KEY is not set in the environment")
+        raise NotSubmitted("SMTP2GO_API_KEY is not set in the environment")
     return key
 
 
@@ -37,8 +43,17 @@ def send_email(to: list[str], sender: str, subject: str,
         headers={"Content-Type": "application/json",
                  "X-Smtp2go-Api-Key": key},
         method="POST")
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        raw = resp.read().decode("utf-8", "replace")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 401, 403, 404, 413, 422, 429):
+            raise NotSubmitted(f"SMTP2GO rejected the request (HTTP {exc.code})") from exc
+        raise
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError)):
+            raise NotSubmitted("Cannot connect to SMTP2GO") from exc
+        raise
     try:
         data = json.loads(raw)
     except (ValueError, json.JSONDecodeError):

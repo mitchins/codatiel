@@ -22,6 +22,7 @@ Conventions shared by all collectors:
 
 from __future__ import annotations
 
+import collections
 import datetime as _dt
 import json
 import sqlite3
@@ -64,6 +65,7 @@ FAILED_DECISIONS = frozenset({
 })
 
 REVIEW_STATES = (
+    "queued", "deferred", "reviewed", "stale", "blocked", "inconclusive", "excluded",
     "pending",
     "running",
     "completed",
@@ -92,10 +94,12 @@ def review_state(decision: str, original_decision: str = "") -> str:
         return "failed"
     if dec == "completed":
         return "completed"
-    if dec in ("in_progress", "queued"):
+    if dec == "queued":
+        return "queued"
+    if dec == "in_progress":
         return "running"
-    if dec in ("deferred", "draft"):
-        return "pending"
+    if dec in ("deferred", "draft", "skipped:draft", "skipped:paused"):
+        return "deferred"
     return "skipped_replayed"
 
 
@@ -162,8 +166,9 @@ def read_poll(state_dir: Path | str) -> dict[str, Any]:
         last = ""
     tail: list[str] = []
     try:
-        lines = (Path(state_dir) / "poll.log").read_text(
-            encoding="utf-8").splitlines()
+        with (Path(state_dir) / "poll.log").open("rb") as log:
+            log.seek(max(0, log.seek(0, 2) - 65536))
+            lines = log.read().decode("utf-8", "replace").splitlines()
         tail = lines[-30:]
     except Exception:
         tail = []
@@ -268,10 +273,7 @@ def collect_overview(state_dir: Path | str,
         data["ledger"] = _spend_totals(cx)
         data["decisions"] = _decisions(cx)
         data["reviews"] = _review_counts(cx)
-        data["budget_blocked"] = _recent_by_state(
-            cx, "budget_blocked", limit=10)
-        data["stale"] = _recent_by_state(cx, "stale_superseded", limit=10)
-        data["failed"] = _recent_by_state(cx, "failed", limit=10)
+        data.update(current_queue(cx, state_dir))
         data["recent"] = _recent_activity(cx)
         data["efficiency"] = _efficiency_summary(cx)
         try:
@@ -349,42 +351,140 @@ def _review_counts(cx: sqlite3.Connection) -> dict[str, Any]:
         rows = _rows(cx, "SELECT status FROM reviews")
     except Exception:
         return {"completed": 0, "failed": 0, "prs_reviewed": 0}
-    done = [r for r in rows if r.get("status") in ("complete", "inconclusive")]
-    failed = [r for r in rows if r not in done]
+    done = [r for r in rows if r.get("status") == "complete"]
+    failed = [r for r in rows if r.get("status") == "failed"]
     try:
         prs = _rows(cx, "SELECT DISTINCT repo, pr FROM reviews "
-                         "WHERE status IN ('complete','inconclusive')")
+                         "WHERE status='complete'")
     except Exception:
         prs = []
     return {"completed": len(done), "failed": len(failed),
+            "inconclusive": sum(r.get("status") == "inconclusive" for r in rows),
             "prs_reviewed": len(prs)}
 
 
-def _recent_by_state(cx: sqlite3.Connection, state: str,
-                     limit: int = 10) -> list[dict]:
+def current_queue(cx, state, only=None):
+    """A complete scan defines membership. History can explain, never invent, a head."""
+    from codatiel_i2 import scope
+    data = {"current": [], "budget_blocked": [], "stale": [], "failed": [],
+            "scan_at": None, "coverage_warning": ""}
     try:
-        rows = _rows(
-            cx, "SELECT delivery_id, repo, pr, head_sha, decision, "
-                "reason, cost_usd, received_ts, detail FROM deliveries "
-                "ORDER BY received_ts DESC LIMIT 500")
-    except Exception:
-        return []
-    out = []
-    for row in rows:
-        if review_state(row.get("decision") or "",
-                        _original_decision(row)) != state:
-            continue
-        out.append({"delivery_id": row.get("delivery_id"),
-                    "repo": row.get("repo"), "pr": row.get("pr"),
-                    "head_sha": (row.get("head_sha") or "")[:12],
-                    "decision": row.get("decision"),
-                    "reason": row.get("reason"),
-                    "cost_usd": row.get("cost_usd"),
-                    "github_url": GITHUB_URL.format(
-                        repo=row.get("repo"), pr=row.get("pr"))})
-        if len(out) >= limit:
-            break
-    return out
+        scan = scope.read(state / "scan.json")
+        if scan is None:
+            data["coverage_warning"] = "Waiting for the first complete scan."
+            return data
+        data["scan_at"] = scan["at"]
+        groups = scope.groups(state)
+        active = {(r["name"], r["id"]) for g in groups for r in g["repos"] if r["enabled"]}
+        if scan["revisions"] != scope.revisions(groups):
+            data["coverage_warning"] = "Selection changed. Waiting for the worker to confirm it."
+        elif ((state / "poll.error").exists() or (state / "inventory.error").exists()
+              or poll_status({"last_successful_poll": scan["at"]})["state"] in ("error", "stale")):
+            data["coverage_warning"] = "Coverage unconfirmed. Showing the last complete inventory."
+        elif any(r.get("hold") for g in groups for r in g["repos"]):
+            data["coverage_warning"] = "Some repositories are on hold. See Repositories for details."
+        limits = _effective_limits(state)
+        remaining = None
+        for row in scan["rows"]:
+            key = row["repo"], row["pr"]
+            if (only and key != only) or (key[0], row["id"]) not in active:
+                continue
+            item = _current_revision(cx, row)
+            data["current"].append(item)
+            if item["decision"] == "skipped:ceiling" and item["status"] == "blocked":
+                if remaining is None:
+                    remaining = _budget_remaining(_spend_totals(cx), limits, cx=cx)
+                item["reserve"] = limits.get("reserve_usd")
+                item["remaining"] = remaining
+                data["budget_blocked"].append(item)
+            if item["stale"]:
+                data["stale"].append(item)
+            if item["status"] == "failed":
+                data["failed"].append(item)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, opcfg.OperatorConfigError):
+        data.update(current=[], budget_blocked=[], stale=[], failed=[],
+                    coverage_warning="Current coverage unavailable. Check worker state.")
+    data["current"].sort(key=lambda r: (r["status"] not in ("blocked", "failed"),
+                                       r["repo"], r["pr"]))
+    return data
+
+
+def _current_revision(cx, row):
+    repo, pr, head = row["repo"], row["pr"], row["head"]
+    def last(sql, args=(repo, pr)):
+        return next(iter(_rows(cx, sql, args)), {})
+    cp = last("SELECT * FROM checkpoints WHERE repo=? AND pr=?")
+    attempt = last("SELECT kind, status, base_sha, head_sha FROM reviews WHERE repo=? AND pr=? "
+                   "ORDER BY finished_ts DESC, id DESC LIMIT 1")
+    completed = last("SELECT kind, base_sha, head_sha FROM reviews "
+                     "WHERE repo=? AND pr=? AND status='complete' "
+                     "ORDER BY finished_ts DESC, id DESC LIMIT 1")
+    good = completed.get("head_sha")
+    event = last("SELECT decision, detail, reason FROM deliveries WHERE repo=? AND pr=? AND head_sha=? "
+                 "ORDER BY received_ts DESC, rowid DESC LIMIT 1", (repo, pr, head))
+    decision = event.get("decision", "")
+    if decision == "skipped:replay":
+        decision = _original_decision(event)
+    detail = _parse_detail(event.get("detail"))
+    retarget = detail.get("retarget") or {}
+    replacement_grant = detail.get("replacement_grant")
+    if replacement_grant and replacement_grant != row.get("grant"):
+        decision = ""  # An old consent interval cannot have a current budget hold.
+    attempt_base = attempt.get("base_sha")
+    if attempt.get("kind") == "incremental":
+        # An incremental diff starts at the previous reviewed head. Its
+        # target is stored separately, or inherited on older unchanged bases.
+        attempt_base = detail.get("target_base") or cp.get("last_reviewed_base")
+    matched = cp.get("last_reviewed_head") == head and cp.get("last_reviewed_base") == row["base"]
+    inconclusive = attempt.get("head_sha") == head and attempt.get("status") == "inconclusive"
+    stale = bool((good and (good != head or not matched))
+                 or (inconclusive and attempt_base != row["base"] and not matched))
+    if cp.get("status") == "in_progress" and cp.get("in_progress_head") == head:
+        status, reason = "running", "Review in progress"
+    elif cp.get("status") == "interrupted" and cp.get("in_progress_head") in (head, "", None):
+        status, reason = "failed", "Interrupted review. Check spend, then run events review for this head."
+    elif ((inconclusive and attempt_base == row["base"])
+          or matched and cp.get("last_result") == "inconclusive" and not attempt):
+        status, reason = "inconclusive", "Review could not reach a conclusion"
+    elif matched and good == head:
+        status, reason = "reviewed", "Review complete"
+        if completed.get("kind") == "incremental":
+            reason = f'Incremental review from {completed["base_sha"][:12]} to {head[:12]}'
+    elif row["draft"]:
+        status, reason = "deferred", "Waiting for ready"
+    elif ((cp.get("status") == "grandfathered" and cp.get("baseline_head") == head)
+          or decision == "skipped:historical"):
+        status, reason = "excluded", "Waiting for the next push"
+    elif decision == "skipped:ceiling":
+        from codatiel_i2.event_pipeline import BUDGET_RETRY_MAX_ATTEMPTS
+        exhausted = detail.get("budget_retry_attempts", 0) >= BUDGET_RETRY_MAX_ATTEMPTS
+        status = "blocked"
+        reason = ("Budget retries exhausted. A manual review is required." if exhausted
+                  else "Budget blocked this commit. Codatiel rechecks eligibility on each scan.")
+    elif decision == "skipped:paused":
+        status, reason = "deferred", "Reviews paused"
+    elif decision == "skipped:verification_pending":
+        status, reason = "deferred", "Paid review saved. Waiting to confirm the PR before delivery."
+    elif decision == "skipped:unverified":
+        status, reason = "deferred", "Could not confirm the commit. Rechecking on the next scan."
+    elif decision == "skipped:stale_superseded":
+        status, reason = "stale", "Review could not be confirmed. Check history before retrying."
+    elif decision == "failed" or decision.startswith("needs_attention"):
+        status, reason = "failed", "Check review history"
+    elif (decision == "completed" and not matched and retarget.get("base") == row["base"]
+          and retarget.get("grant") == row.get("grant")):
+        status, reason = "queued", "Target changed before delivery. Waiting for a full review."
+    elif decision == "queued" or cp.get("queued_head") == head:
+        status, reason = "queued", "Waiting for the worker"
+    elif stale:
+        status, reason = "stale", "Current revision needs a review"
+        if (good == head or inconclusive) and not matched:
+            reason = "The target branch changed. Waiting for a new PR commit or a manual review."
+    else:
+        status, reason = "pending", "Awaiting eligibility check"
+    return {"repo": repo, "pr": pr, "head_sha": head, "last_reviewed_head": good,
+            "stale": stale, "status": status, "reason": reason, "decision": decision,
+            "github_url": GITHUB_URL.format(repo=repo, pr=pr)}
 
 
 def _recent_activity(cx: sqlite3.Connection,
@@ -591,14 +691,10 @@ def collect_repos(state_dir: Path | str) -> dict[str, Any]:
             cfg = pipe_mod.config_from_env()
             cfg.state_dir = state_dir
             cfg = opcfg.apply_to_event_config(cfg)
-            effective = list(opcfg.effective_repos(
-                settings, list(cfg.repos or [])))
+            effective = list(cfg.repos)
         except Exception:
-            try:
-                effective = list(json.loads(
-                    _meta(cx, "repos") or "[]"))
-            except Exception:
-                effective = []
+            effective = []
+        data.update(current_queue(cx, state_dir))
         data["available"] = True
         data["effective_repos"] = effective
         for repo in effective:
@@ -612,6 +708,10 @@ def collect_repos(state_dir: Path | str) -> dict[str, Any]:
         for repo in sorted(set(known or []) - set(effective)):
             data["repos"].append(_repo_row(cx, repo, settings,
                                            enabled=False))
+        for item in data["repos"]:
+            current = [row for row in data["current"] if row["repo"] == item["repo"]]
+            item["prs"] = current
+            item["queue_by_state"] = dict(collections.Counter(r["status"] for r in current))
     finally:
         close_ro(cx)
     return data
@@ -686,6 +786,7 @@ def collect_pr(state_dir: Path | str, repo: str, pr: int) -> dict[str, Any]:
             cps = []
         data["available"] = True
         data["checkpoint"] = _shorten(cps[0]) if cps else None
+        data.update(current_queue(cx, state_dir, (repo, pr)))
         try:
             deliveries = _rows(
                 cx, "SELECT * FROM deliveries WHERE repo=? AND pr=? "
@@ -709,7 +810,7 @@ def collect_pr(state_dir: Path | str, repo: str, pr: int) -> dict[str, Any]:
                          (repo, pr))
         except Exception:
             fdel = []
-        data["found"] = bool(cps or deliveries or reviews)
+        data["found"] = bool(cps or deliveries or reviews or data["current"])
         data["deliveries"] = [_delivery_view(d, state_dir) for d in deliveries]
         data["reviews"] = [_review_view(r) for r in reviews]
         data["publications"] = [_shorten(p) for p in pubs]
@@ -958,23 +1059,17 @@ def _spend_by_model(state_dir: Path,
     return sorted(agg.values(), key=lambda d: d["model"])
 
 
-def _classify_receipt(receipt: Any) -> str:
+def _classify_receipt(receipt: Any, count: int = 1) -> str:
+    from codatiel_i2.service import _receipt_delivered
     if not isinstance(receipt, dict):
         return "attempted-no-receipt"
-    if receipt.get("ok") is True:
-        return "delivered"
-    try:
-        failed = int(receipt.get("failed") or 0)
-        succeeded = int(receipt.get("succeeded") or 0)
-    except (TypeError, ValueError):
-        failed, succeeded = 1, 0
-    if receipt.get("parsed") and failed == 0 and succeeded > 0:
-        return "delivered"
-    return "failed"
+    if receipt.get("fixture"):
+        return "preview"
+    return "delivered" if _receipt_delivered(receipt, count) else "failed"
 
 
 def _email_outcomes(state_dir: Path, light: list[dict]) -> dict[str, Any]:
-    counts = {"delivered": 0, "failed": 0, "attempted-no-receipt": 0,
+    counts = {"delivered": 0, "failed": 0, "attempted-no-receipt": 0, "preview": 0,
               "no-delivery-record": 0}
     # No row cap: every applicable review is aggregated so the counts
     # are complete, never silently partial.
@@ -986,16 +1081,19 @@ def _email_outcomes(state_dir: Path, light: list[dict]) -> dict[str, Any]:
         path = Path(run_dir)
         record = path if path.is_absolute() else state_dir / path
         try:
+            if not (record / "delivery.json").exists() and (record / "preview.json").is_file():
+                counts["preview"] += 1
+                continue
             payload = json.loads((record / "delivery.json").read_text(
                 encoding="utf-8"))
+            outcome = _classify_receipt(payload.get("transport_receipt"),
+                                        len(payload.get("to") or []) or 1)
         except Exception:
             counts["no-delivery-record"] += 1
             continue
-        outcome = _classify_receipt(payload.get("transport_receipt"))
         counts[outcome] = counts.get(outcome, 0) + 1
     return {"by_outcome": counts,
-            "note": "Shadow digest emails only — this pipeline never "
-                    "posts PR comments."}
+            "note": "Mail service acceptance is tracked separately from GitHub comments."}
 
 
 def _publications(state_dir: Path,

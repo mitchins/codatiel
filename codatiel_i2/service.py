@@ -166,7 +166,8 @@ def review_local(repo_root: Path | str, base: str, head: str, *, model: Any,
                  playbook_name: str | None = None,
                  playbook_text: str | None = None,
                  inventory_strategy: str = INVENTORY_STRATEGY, enable_final: bool = False,
-                 delegation: Any | None = None) -> dict[str, Any]:
+                 delegation: Any | None = None,
+                 delivery_id: str | None = None) -> dict[str, Any]:
     """Run one canonical review over a local repository revision pair."""
     ws = prepare_local_workspace(Path(repo_root), base, head,
                                  Path(work_root))
@@ -183,7 +184,8 @@ def review_local(repo_root: Path | str, base: str, head: str, *, model: Any,
                        playbook_text=playbook_text,
                        inventory_strategy=inventory_strategy,
                        enable_final=enable_final,
-                       delegation=delegation)
+                       delegation=delegation,
+                       delivery_id=delivery_id)
 
 
 def review_pr(repo: str, pr: int, *, model: Any, model_name: str,
@@ -193,14 +195,15 @@ def review_pr(repo: str, pr: int, *, model: Any, model_name: str,
               rate: dict[str, Any] | None = None,
               rate_status: str = "unconfirmed",
               max_usd_per_review: float | None = None,
-              tool_budget: int = 40,
+               tool_budget: int = 40,
                variant: str = "baseline",
                expected_base: str | None = None,
                expected_head: str | None = None,
                playbook_name: str | None = None,
                playbook_text: str | None = None,
                inventory_strategy: str = INVENTORY_STRATEGY, enable_final: bool = False,
-               delegation: Any | None = None) -> dict[str, Any]:
+               delegation: Any | None = None,
+               delivery_id: str | None = None) -> dict[str, Any]:
     """Run one canonical review over a GitHub PR (base/head from the PR).
 
     When ``expected_base``/``expected_head`` are given (frozen roster SHAs),
@@ -239,7 +242,8 @@ def review_pr(repo: str, pr: int, *, model: Any, model_name: str,
                       playbook_text=playbook_text,
                       inventory_strategy=inventory_strategy,
                       enable_final=enable_final,
-                      delegation=delegation)
+                      delegation=delegation,
+                      delivery_id=delivery_id)
     if out.get("status") in ("complete", "inconclusive") and out.get(
             "run_dir"):
         # IDENTITY-01: bind the review to its (repo, PR, SHAs, run ID)
@@ -250,7 +254,8 @@ def review_pr(repo: str, pr: int, *, model: Any, model_name: str,
                 out["run_dir"], repo_slug=repo, pr_number=pr,
                 base_sha=ws.base_sha, head_sha=ws.head_sha,
                 run_id=Path(out["run_dir"]).name,
-                binder="service:review_pr")
+                binder="service:review_pr",
+                delivery_id=delivery_id)
         except Exception as exc:
             return {"status": "failed", "stage": "identity",
                     "error": f"identity binding refused: {exc}",
@@ -341,7 +346,8 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
                playbook_name: str | None = None,
                playbook_text: str | None = None,
                inventory_strategy: str = INVENTORY_STRATEGY, enable_final: bool = False,
-               delegation: Any | None = None) -> dict[str, Any]:
+               delegation: Any | None = None,
+               delivery_id: str | None = None) -> dict[str, Any]:
     import os
 
     from codatiel_i2 import providers as providers_mod
@@ -615,7 +621,8 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
                             playbook_text=playbook_text,
                             inventory_strategy_name=inventory_strategy_name,
                             pr_number=pr_number,
-                            delegation_summary=_delegation_summary())
+                            delegation_summary=_delegation_summary(),
+                            delivery_id=delivery_id)
                 except Exception:
                     pass
             partial_result = getattr(exc, "run_data", None)
@@ -632,7 +639,8 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
                 playbook_text=playbook_text,
                 inventory_strategy_name=inventory_strategy_name,
                 pr_number=pr_number,
-                delegation_summary=_delegation_summary())
+                delegation_summary=_delegation_summary(),
+                delivery_id=delivery_id)
         # R1.1 pricing halts are controlled incomplete states with the same
         # partial-trace preservation. PricingUnbounded: the ledger holds a
         # PRICING_PARTIAL request whose true cost is unbounded above, so no
@@ -656,7 +664,8 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
                 playbook_text=playbook_text,
                 inventory_strategy_name=inventory_strategy_name,
                 pr_number=pr_number,
-                delegation_summary=_delegation_summary())
+                delegation_summary=_delegation_summary(),
+                delivery_id=delivery_id)
         is_budget_ceiling = type(exc).__name__ == "BudgetCeilingExceeded"
         if is_budget_ceiling:
             partial_result = getattr(exc, "run_data", None)
@@ -672,7 +681,8 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
                 playbook_text=playbook_text,
                 inventory_strategy_name=inventory_strategy_name,
                 pr_number=pr_number,
-                delegation_summary=_delegation_summary())
+                delegation_summary=_delegation_summary(),
+                delivery_id=delivery_id)
         # For other agent failures, try to preserve partial trace if available
         partial_result = getattr(exc, "run_data", None)
         return _write_failed_run(
@@ -686,7 +696,8 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
             playbook_text=playbook_text,
             inventory_strategy_name=inventory_strategy_name,
             pr_number=pr_number,
-            delegation_summary=_delegation_summary())
+            delegation_summary=_delegation_summary(),
+            delivery_id=delivery_id)
 
     tool_evidence = _harvest_tool_evidence(result)
     # CONTEXT-01 arm C: the bundle's citable line evidence was returned
@@ -833,6 +844,7 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
         run_dir=run_dir, scan_key=scan_key, run_id=run_id, repo=ws.repo,
         base_sha=base_sha, head_sha=head_sha, config=config,
         pr_number=pr_number, pr_url=pr_url,
+        delivery_id=delivery_id,
         workspace=ws.to_dict(), changes=changes,
         classification=classification, coverage=coverage,
         candidates=candidates, evidence=evidence,
@@ -1420,6 +1432,7 @@ def _write_failed_run(runs_root: Path, ws: Workspace, changes: list[dict],
                playbook_text: str | None = None,
                inventory_strategy_name: str | None = None,
                pr_number: int | None = None,
+               delivery_id: str | None = None,
                delegation_summary: dict[str, Any] | None = None) -> dict[str, Any]:
     """Minimal immutable record for runs that die before disposition.
 
@@ -1508,6 +1521,7 @@ def _write_failed_run(runs_root: Path, ws: Workspace, changes: list[dict],
                 "repo": ws.repo, "base_sha": ws.base_sha,
                 "head_sha": ws.head_sha,
                 "pr_number": pr_number, "pr_url": pr_url,
+                "delivery_id": delivery_id,
                 "created_at": time_mod.utc_now_iso(),
                 "workspace": ws.to_dict(), "status": status,
                 "stage": stage, "error": error})
@@ -1562,16 +1576,17 @@ def _write_failed_run(runs_root: Path, ws: Workspace, changes: list[dict],
             "service_version": SERVICE_VERSION}
 
 
-def _receipt_delivered(receipt: Any) -> bool:
+def _receipt_delivered(receipt: Any, count: int = 1) -> bool:
     """A transport receipt that proves the bytes were accepted."""
-    if not isinstance(receipt, dict):
+    if (not isinstance(receipt, dict) or receipt.get("fixture")
+            or receipt.get("parsed") is False or receipt.get("accepted_by_transport") is False):
         return False
     try:
-        if int(receipt.get("succeeded", 0)) > 0 and int(
-                receipt.get("failed", 0)) == 0:
-            return True
+        if "succeeded" in receipt or "failed" in receipt:
+            return (int(receipt.get("succeeded", 0)) == count > 0
+                    and int(receipt.get("failed", 0)) == 0 and not receipt.get("failures"))
     except (TypeError, ValueError):
-        pass
+        return False
     return receipt.get("ok") is True
 
 
@@ -1592,12 +1607,49 @@ def _record_delivery_history(run_dir: Path, entry: dict) -> None:
         pass
 
 
+def _message_evidence(record, receipt, address=None):
+    """Only attribute hashes to receipts for a single known message body."""
+    # Acceptance can be reused across runs and across filtered variants.
+    # An item receipt cannot identify the original bytes in the current run.
+    if isinstance(receipt, dict):
+        proofs = receipt.get("per_recipient")
+        if receipt.get("previously_accepted") or (isinstance(proofs, (list, tuple)) and any(
+                isinstance(p, dict) and p.get("previously_accepted") for p in proofs)):
+            return {}
+    variants = record.get("recipient_bodies") or {}
+    if not isinstance(variants, dict):
+        return {}
+    if address is None and variants:
+        if len(record["to"]) != 1:
+            return {}  # A mixed batch has per-recipient evidence only.
+        address = record["to"][0]
+    body = variants.get(address, record)
+    if not isinstance(body, dict) or not body.get("body_sha256"):
+        return {}
+    return {"subject": record["subject"], "body_sha256": body["body_sha256"],
+            "html_sha256": body.get("html_sha256")}
+
+
+def _recipient_receipt(receipts, total):
+    if total == 1:
+        return receipts[0]
+    accepted = sum(_receipt_delivered(proof) for proof in receipts)
+    # Readers of older receipts treat any success with zero failures as
+    # complete. Keep all unconfirmed addresses in failed and identify the
+    # not-yet-attempted subset separately.
+    summary = {"parsed": True, "succeeded": accepted, "failed": total - accepted,
+               "per_recipient": list(receipts)}
+    if len(receipts) < total:
+        summary["pending"] = total - len(receipts)
+    return summary
+
+
 def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
                    transport: Any = None,
                    subject: str | None = None,
                    text_body: str | None = None,
                    context: str | None = None,
-                   force: bool = False) -> dict[str, Any]:
+                   force: bool = False, exclude_reuse=frozenset()) -> dict[str, Any]:
     """Deliver the shadow digest for a completed run. No PR comments ever:
     the only outbound channel is the digest transport (SMTP2GO in ops,
     fixture transport in tests/gates).
@@ -1613,7 +1665,9 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
     no-op (returns the stored record marked already-delivered) unless
     `force` is set for an explicit operator replay.
     """
-    run_dir = Path(run_dir)
+    from codatiel_i2 import scope
+    state = scope.configured_state()
+    run_dir = scope.checked_run(state, run_dir) if state else Path(run_dir)
     run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     # IDENTITY-01: verify the bound (repo, PR, SHAs, run) identity
     # before anything is rendered or sent. A caller label may only
@@ -1647,7 +1701,7 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
             raise
     if text_body is None:
         from codatiel_i2 import digest_model as _DM
-        _model = _DM.build_review_model(run_dir, context=context)
+        _model = _DM.build_review_model(run_dir, context=context, exclude_reuse=exclude_reuse)
         text = _DM.render_text(_model)
         html_body: str | None = _DM.render_html(_model)
     else:
@@ -1660,22 +1714,37 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
                    if html_body is not None else None)
     subj = subject or _default_subject(run_dir, run, context,
                                          bound=_ident)
+    if getattr(transport, "preview", False):
+        preview = {"to": to, "subject": subj, "body": text, "html_body": html_body,
+                   "preview": True, "transport_receipt": transport(to, subj, text, html_body)}
+        write_json(run_dir / "preview.json", preview)
+        return preview
+    if state:
+        if force:
+            raise ValueError("Managed delivery cannot override recipient receipts")
+        if not _ident or not scope.permits(state, _ident["repo_slug"], "email",
+                                           recipients=to, sender=sender):
+            raise ValueError("Email disabled for this repository or recipient")
+    to = list(dict.fromkeys(to))
+    via = "smtp2go" if transport is None else "custom"
     try:
         existing = json.loads((run_dir / "delivery.json").read_text(
             encoding="utf-8"))
     except Exception:  # noqa: BLE001 - no prior delivery on record
         existing = None
     if (not force and isinstance(existing, dict)
+            and existing.get("sender") == sender and existing.get("subject") == subj
+            and sorted(existing.get("to") or []) == sorted(to)
+            and existing.get("transport", "smtp2go") == via
             and existing.get("body_sha256") == body_sha256
             and existing.get("html_sha256") == html_sha256
-            and _receipt_delivered(existing.get("transport_receipt"))):
+            and _receipt_delivered(existing.get("transport_receipt"), len(to))):
         existing = dict(existing)
         existing["delivery"] = "already-delivered"
         write_json(run_dir / "delivery.json", existing)
         _record_delivery_history(run_dir, {
-            "outcome": "already-delivered", "subject": subj,
-            "body_sha256": body_sha256,
-            "receipt": existing.get("transport_receipt") or {}})
+            "outcome": "already-delivered", **_message_evidence(existing, existing["transport_receipt"]),
+            "receipt": existing["transport_receipt"]})
         return existing
     # Durable pre-send record: the exact bodies and their hashes are
     # persisted BEFORE transport, so an accepted-but-unpreserved digest
@@ -1685,7 +1754,7 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
         bound_for_record = _RI.load_identity(run_dir)
     except Exception:  # noqa: BLE001 - record stays unlabeled
         bound_for_record = None
-    record = {"to": to, "sender": sender, "subject": subj,
+    record = {"to": to, "sender": sender, "subject": subj, "transport": via,
               "run_id": run.get("run_id"), "repo": run.get("repo"),
               "identity": bound_for_record,
               "body_sha256": body_sha256, "body": text,
@@ -1695,7 +1764,38 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
     send = transport or (lambda t, s, b, h=None: _smtp2go_send(
         t, sender, s, b, h))
     try:
-        receipt = send(to, subj, text, html_body)
+        if transport is None:
+            from codatiel_i2 import mail_delivery
+            def save_variant(address, body, html):
+                variant = {"body": body, "html_body": html,
+                           "body_sha256": _hashlib.sha256(body.encode()).hexdigest(),
+                           "html_sha256": _hashlib.sha256(html.encode()).hexdigest() if html else None}
+                record.setdefault("recipient_bodies", {})[address] = variant
+                write_json(run_dir / "delivery.json", record)
+                _record_delivery_history(run_dir, {"outcome": "prepared", "recipient": address,
+                                                   "subject": subj, **variant})
+
+            def save_recipient(address, receipts):
+                # Record each result before the next consent or PR check.
+                proof = receipts[-1]
+                record["transport_receipt"] = _recipient_receipt(receipts, len(to))
+                write_json(run_dir / "delivery.json", record)
+                outcome = "accepted" if _receipt_delivered(proof) else "unconfirmed"
+                if isinstance(proof, dict) and proof.get("previously_accepted"):
+                    outcome = "previously-accepted"
+                _record_delivery_history(run_dir, {
+                    "outcome": outcome, "recipient": address, "receipt": proof,
+                    **_message_evidence(record, proof, address)})
+
+            receipts = mail_delivery.deliver(
+                state, run_dir, _ident, record, send, _receipt_delivered, context,
+                _model if text_body is None else None, None if force else existing,
+                save_variant, save_recipient)
+            if all(r.get("previously_accepted") for r in receipts):
+                record["delivery"] = "already-delivered"
+            receipt = _recipient_receipt(receipts, len(to))
+        else:
+            receipt = send(to, subj, text, html_body)
     except Exception as exc:
         _record_delivery_history(run_dir, {
             "outcome": "transport-error", "subject": subj,
@@ -1705,8 +1805,8 @@ def deliver_shadow(run_dir: Path | str, *, to: list[str], sender: str,
     record["transport_receipt"] = receipt
     write_json(run_dir / "delivery.json", record)
     _record_delivery_history(run_dir, {
-        "outcome": "sent", "subject": subj,
-        "body_sha256": body_sha256,
+        "outcome": record.get("delivery") or ("sent" if _receipt_delivered(receipt, len(to)) else "unconfirmed"),
+        **_message_evidence(record, receipt),
         "receipt": receipt if isinstance(receipt, dict) else {}})
     return record
 

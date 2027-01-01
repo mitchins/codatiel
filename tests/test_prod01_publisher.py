@@ -62,7 +62,7 @@ class FakeGH:
             raise RuntimeError("gh api failed: boom")
         if path.endswith(f"/pulls/{PR}"):
             return {"head": {"sha": self.head},
-                    "base": {"sha": self.base},
+                    "base": {"sha": self.base, "repo": {"id": 1}},
                     "state": self.state, "merged": self.merged,
                     "draft": False}
         if "files" in path:
@@ -119,6 +119,8 @@ def _make_run(tmp_path: Path, name="run", *, status="complete",
 
 @pytest.fixture
 def store(tmp_path: Path):
+    from tests.scope_helpers import grant
+    grant(tmp_path)
     st = S.Store(tmp_path / "events.sqlite")
     yield st
     st.close()

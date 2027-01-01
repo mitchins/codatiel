@@ -198,6 +198,8 @@ def get_pr_live(repo: str, pr: int,
     except AttributeError:
         raise RuntimeError("gh PR response malformed")
     return {"head_sha": head, "base_sha": base,
+            "base_ref": (payload.get("base") or {}).get("ref"),
+            "repo_id": ((payload.get("base") or {}).get("repo") or {}).get("id"),
             "state": str(payload.get("state") or ""),
             "merged": bool(payload.get("merged")),
             "draft": bool(payload.get("draft"))}
@@ -235,7 +237,7 @@ def list_issue_comments(repo: str, pr: int,
 
 # -- review loading ---------------------------------------------------------
 
-def _load_model(run_dir: Path) -> tuple[dict, dict, dict, dict]:
+def _load_model(run_dir: Path, *, exclude_reuse=frozenset()) -> tuple[dict, dict, dict, dict]:
     """Bound model + raw review pieces. Raises RuntimeError on refusal."""
     from codatiel_i2 import digest_model as dm_mod
     from codatiel_i2 import review_identity as ri_mod
@@ -252,7 +254,7 @@ def _load_model(run_dir: Path) -> tuple[dict, dict, dict, dict]:
             encoding="utf-8"))
     except Exception as exc:
         raise RuntimeError(f"run artifacts unreadable: {exc}")
-    model = dm_mod.build_review_model(run_dir)
+    model = dm_mod.build_review_model(run_dir, exclude_reuse=exclude_reuse)
     return model, ident, run, shadow
 
 
@@ -296,9 +298,7 @@ def build_comment_body(model: dict, ident: dict) -> str:
               f"(run `{ident['run_id']}`). Advisory only: this comment "
               f"approves nothing, requests no changes, and modifies no "
               f"code. Uncorroborated items need human judgment — see "
-              f"Review status labels. The full digest was emailed "
-              f"separately; email delivery is independent of this "
-              f"comment.*"]
+              f"Review status labels.*"]
     return "\n".join(lines) + "\n"
 
 
@@ -308,7 +308,7 @@ def post_review_comment(*, run_dir: Path | str, store: Any,
                            gh: Callable | None = None,
                            now: float | None = None,
                            superseded_by: int | None = None,
-                           ) -> dict:
+                           exclude_reuse=frozenset()) -> dict:
     """Publish one consolidated comment for a qualifying review.
 
     ``gh`` is the injectable transport: ``gh(path)`` for GETs and
@@ -329,10 +329,13 @@ def post_review_comment(*, run_dir: Path | str, store: Any,
                 "GitHub comments not armed (no arming watermark); "
                 "historical backlog never auto-publishes"}
     try:
-        model, ident, run, shadow = _load_model(run_dir)
+        model, ident, run, shadow = _load_model(run_dir, exclude_reuse=exclude_reuse)
     except RuntimeError as exc:
         return {"outcome": "refused", "reason": str(exc)[:300]}
     repo = str(ident["repo_slug"])
+    from codatiel_i2.scope import publication_allowed
+    if not publication_allowed(store, repo, "findings"):
+        return {"outcome": "refused", "reason": "GitHub findings are off for this repository"}
     try:
         pr = int(ident["pr_number"])
     except (TypeError, ValueError):
@@ -368,7 +371,7 @@ def post_review_comment(*, run_dir: Path | str, store: Any,
     if not live.get("head_sha"):
         return _refuse(store, repo, pr, head, run_id, now,
                        "live PR head unknown; ambiguous, email-only")
-    if live.get("state") != "open" or live.get("merged"):
+    if live.get("state") != "open" or live.get("merged") or live.get("draft"):
         return _refuse(store, repo, pr, head, run_id, now,
                        f"PR lifecycle is {live.get('state')!r} "
                        f"(merged={live.get('merged')}); close/merge/reopen "
@@ -395,12 +398,14 @@ def post_review_comment(*, run_dir: Path | str, store: Any,
         changed_paths=changed, existing_threads=[],
         superseded_by=superseded_by)
     email_only = verdict.get("email_only") or []
-    audit = "; ".join(str(e.get("reason") or "") for e in email_only[:5])
     if verdict.get("reason", "").startswith(
             ("superseded", "head moved", "ambiguous")):
         return _refuse(store, repo, pr, head, run_id, now,
                        f"publication eligibility refused: "
                        f"{verdict.get('reason')}")
+    if email_only:
+        return _refuse(store, repo, pr, head, run_id, now,
+                       "Consolidated comment contains email-only claims")
     # Idempotent retry: an existing row reconciles against the live
     # comment list before any post. A failed lookup is ambiguous — it
     # must never fall through to a duplicate post.
@@ -443,6 +448,8 @@ def post_review_comment(*, run_dir: Path | str, store: Any,
         return _refuse(store, repo, pr, head, run_id, now,
                        f"comment render failed: {type(exc).__name__}: {exc}")
     try:
+        if not publication_allowed(store, repo, "findings", live=live):
+            return {"outcome": "refused", "reason": "Publishing permission changed"}
         posted = gh_post_comment(repo, pr, body,
                                  runner=_post_runner(gh))
     except RuntimeError as exc:
@@ -451,8 +458,6 @@ def post_review_comment(*, run_dir: Path | str, store: Any,
     comment_id = str(posted.get("id") or "")
     reason = (f"posted consolidated comment for {repo}#{pr} "
               f"{head[:12]} run {run_id}")
-    if audit:
-        reason += f" [claim-level email-only: {audit[:200]}]"
     if existing is not None:
         store.publication_update(repo, pr, head, run_id, comment_id,
                                  "posted", reason, now=now)

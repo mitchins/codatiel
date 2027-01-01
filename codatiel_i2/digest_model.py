@@ -204,9 +204,23 @@ def _semdup_entry(sem: dict) -> dict:
                  "is made; the ordinary review findings above stand on "
                  "their own.")
     elif effective_full:
+        preskipped = int(sem.get("mirror_skipped") or 0) + int(
+            sem.get("scaffold_skipped") or 0)
+        if not preskipped:
+            # Legacy or reuse-only records predate the counters: fall
+            # back to suppressed rows carrying preskip reasons.
+            preskipped = sum(
+                1 for s in suppressed
+                if isinstance(s, dict) and s.get("reason") in (
+                    "mirror_of_published", "scaffold_setup"))
         if examined_targets == 0 and not pairs and not published:
-            state = ("No changed units in scope and nothing skipped — a "
-                     "genuine clean outcome for this check.")
+            if preskipped:
+                state = (f"Complete: no pairs examined — {preskipped} "
+                         "candidate pair(s) deterministically filtered "
+                         "before inference (mirrors/scaffolding).")
+            else:
+                state = ("No changed units in scope and nothing skipped "
+                         "— a genuine clean outcome for this check.")
         else:
             state = (f"Complete: {examined_targets} changed units "
                      f"examined, {pairs_display}, {len(published)} reuse "
@@ -284,7 +298,7 @@ def _semdup_entry(sem: dict) -> dict:
 
 
 def build_review_model(run_dir: Path | str,
-                       context: str | None = None) -> dict:
+                       context: str | None = None, *, exclude_reuse=frozenset()) -> dict:
     """Assemble the delivery-independent review model from artifacts."""
     run_dir = Path(run_dir)
     run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
@@ -305,6 +319,11 @@ def build_review_model(run_dir: Path | str,
             sem = {}
     except OSError:
         sem = {}
+    if exclude_reuse and sem:
+        from codatiel_i2.event_pipeline import _finding_hash_from_row
+        sem["published"] = [p for p in (sem.get("published") or [])
+                            if _finding_hash_from_row(p) not in exclude_reuse]
+        sem.pop("opportunity_groups", None)
     ctx = parse_event_context(context)
     # IDENTITY-01: the (repo, PR, SHAs, run) identity is bound to the
     # run dir, never taken from the caller label. The label may only
@@ -535,6 +554,7 @@ _REASON_GLOSSARY = {
     "deterministic_drop": "a deterministic overlap check ruled it out",
     "duplicate_of_review": "the ordinary review already covers it",
     "mirror_of_published": "the same pair published in the other direction",
+    "scaffold_setup": "shared test setup/teardown skipped before inference",
     "delta pair budget exhausted": "pair budget reached before it",
     "experimental pair budget": "held back by the explicit experiment limit",
     "budget_stop": "stopped by the spending guard before inference",

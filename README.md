@@ -2,92 +2,41 @@
 
 # Codatiel I2
 
-Codatiel I2 is an experimental, agentic, repository-aware code reviewer.
+Codatiel reviews GitHub pull requests. Its OpenAI Agents SDK worker investigates
+pinned revisions with source tools and validates cited evidence. Findings are
+advisory. Review quality is still under evaluation.
 
-It investigates pull requests with the OpenAI Agents SDK: a model directs
-revision-bound source tools (read, diff, search, definitions, callers)
-against pinned base and head revisions, and every cited piece of evidence is
-replayed and validated before any finding is reported.
+## Start with a private beta installation
 
-Status: review usefulness is still under qualification. Findings are
-advisory only — Codatiel never posts automatic public PR comments, and
-nothing here is production-ready. An 80% real-material-useful bar for
-public comments is a goal, not a claim.
+[Set up the Docker worker and dashboard](docs/CONSUMER_SETUP.md).
+The dashboard opens at [Repositories](http://127.0.0.1:8487/repos). A fresh
+installation discovers available repository names and starts with **None**.
+Selecting repositories can send code to OpenAI and incur charges.
 
-## Operator dashboard (DASH-01)
+- **None** keeps GitHub connected. No pull requests are monitored.
+- **Selected repositories** reviews a fixed selection. Select all current is a
+  shortcut for ticking today's list. Clearing it leaves zero selected.
+- **All in this organisation** also covers future repositories, including
+  private ones. It requires an unrestricted installation and confirmation.
 
-A self-hosted, read-only-first operator dashboard for the event-pipeline
-worker (TEST/DEV). FastAPI + Uvicorn + Jinja2, server-rendered HTML, no
-frontend build pipeline. Views:
+Publishing is separate. GitHub findings, status comments and email each need
+permission for an individual repository and an enabled worker channel.
+New repositories start without publishing permissions.
 
-- `/` — poller status (running/idle/stale/error with the rule shown),
-  last successful poll, spend vs Codatiel limits and remaining budgets
-  (Codatiel ledger ONLY — never presented as total OpenAI spend),
-  review queue grouped by reason (budget-blocked is never shown as
-  completed), decisions by reason, measured cache/stale efficiency,
-  publications, spend by model, digest email outcomes, recent activity
-  with GitHub links.
-- `/repos` — per-repo queue: enabled flag, tracked PRs, latest activity
-  and reason, spend; click through to PRs.
-- `/pr/{repo}/{pr}` — chronological review history: checkpoint, findings
-  generated vs posted vs suppressed-as-previously-delivered, delivery
-  decisions with skip/failure reasons and cache-reuse data,
-  publications.
-- `/spend` — totals, daily ledger series, by repo, by PR, memo stage
-  breakdown (informational, never additive), superseded spend kept
-  separate, unknown cost counted never priced, applicable ceilings.
-- `/efficiency` — COST-01B benefits from measured records (pairs
-  examined/reused/cache hits, hit %, stale prevented, posted receipts);
-  estimated avoided spend is shown as Unavailable, never invented.
-- `/ops` — recent ingestions (filterable by state), budget refusals,
-  bounded budget retries, review failures, publication failures,
-  configuration changes. Auto-refreshes modestly.
-- `/settings` — every `operator.json` control with validation errors
-  shown and the audit trail visible; writes are validated,
-  CSRF-protected, and audit-logged.
+## Check what happened
 
-The dashboard opens `events.sqlite` read-only and never triggers
-inference, comments, or poller changes. A JSON API under `/api/*`
-exposes the same collectors. See `docs/dash-01/deployment.md` for
-installation, loopback/SSH access, and an authenticated reverse-proxy
-example.
+[Overview](http://127.0.0.1:8487/overview) compares the last complete
+open-PR scan with recorded reviews. Follow a commit link to check the exact
+revision. A completed review of an older commit does not cover the current one.
+Select a PR for its review history, costs, delivery decisions and publications.
 
-Settings live in `[state_dir]/operator.json` (beside `events.sqlite`),
-written atomically and audit-logged to
-`[state_dir]/operator-audit.jsonl`. Absent file = env configuration only.
-Precedence: spending limits resolve to the MINIMUM of env and file (a
-stale file can never raise limits); repo allowlist resolves to the
-intersection (file can only narrow); notification destinations use an
-explicitly set file value else env; model profile is file else
-`REVIEW_PIPELINE`, restricted to the fixed choices `terra_only` /
-`terra_luna_additive`, which cannot bypass spend/review contracts. The
-upstream OpenAI project limit is an operator-entered DISPLAY-ONLY field
-with a billing link — never fetched, never enforced, never conflated
-with the Codatiel ledger. Secrets stay in env files: the dashboard never
-reads `*_KEY`/`*_TOKEN` values and masks them if config keys are shown.
+[Spend](http://127.0.0.1:8487/spend) reports Codatiel's own ledger.
+[Efficiency](http://127.0.0.1:8487/efficiency) reports measured reuse.
+[Ops](http://127.0.0.1:8487/ops) shows historical events and retries.
+[Settings](http://127.0.0.1:8487/settings) controls limits, pauses, model
+profile and delivery destinations. The dashboard reads the event database in
+read-only mode. It saves operator settings and repository permissions separately.
+The worker enforces them.
 
-Run it (binds 127.0.0.1 only, port configurable, default 8487):
-
-```
-codatiel-i2 dashboard --port 8487
-# state dir: --state-dir, else CODATIEL_DEV_STATE / CODATIEL_TEST_STATE
-```
-
-Reach it over SSH (nothing listens beyond loopback):
-
-```
-ssh -L 8487:127.0.0.1:8487 operator@codatiel-host
-# then open http://127.0.0.1:8487/
-```
-
-What it cannot do:
-
-- Change review behaviour itself: it only edits `operator.json`; the
-  worker applies it on its next `events` invocation.
-- Raise spend limits above the env configuration, widen the repo
-  allowlist, or select a model outside the fixed choices.
-- Post GitHub PR comments (no code path exists), send mail to anyone but
-  the configured TEST/DEV recipients, or read secret values.
-- Rewrite history: settings changes are append-audited; spend/decision
-  figures are read from the immutable event ledger.
-
+The dashboard has no login. Keep its port on loopback. For a remote host use
+an SSH tunnel such as `ssh -L 8487:127.0.0.1:8487 operator@codatiel-host`.

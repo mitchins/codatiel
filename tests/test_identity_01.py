@@ -207,7 +207,7 @@ def test_correct_labels_send_and_history_reconciles(tmp_path: Path):
 
     def _send(t, s, b, h=None):
         sent.append(s)
-        return {"accepted_by_transport": True, "email_id": "e-" + s}
+        return {"accepted_by_transport": True, "parsed": True, "succeeded": 1, "failed": 0, "email_id": "e-" + s}
 
     r1 = S.deliver_shadow(needle, to=["dev@example.com"],
                           sender="s@example.com", transport=_send,

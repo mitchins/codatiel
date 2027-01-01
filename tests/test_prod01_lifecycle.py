@@ -251,7 +251,7 @@ def test_publish_hold_keeps_email_independent(cfg_store, chain,
     assert _email_bits(row["reason"]).startswith("notified=")
 
 
-def test_publish_unarmed_annotates_but_email_still_sends(cfg_store, chain,
+def test_publish_unarmed_preserves_separate_email_hold(cfg_store, chain,
                                                          monkeypatch):
     """Switch on but not armed: publish refuses, email outcome stands
     byte-identical to the HOLD run."""
@@ -264,8 +264,7 @@ def test_publish_unarmed_annotates_but_email_still_sends(cfg_store, chain,
     assert "github-comment refused" in row["reason"]
     assert "arming" in row["reason"]
     hold_reason = ("full review complete (terra 0, luna-exclusive 0; "
-                   "notified=False (RuntimeError: SMTP2GO_API_KEY is "
-                   "not set in the environment)")
+                   "notified=False (Email off for this repository or destination)")
     assert _email_bits(row["reason"]) == _email_bits(hold_reason)
 
 

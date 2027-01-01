@@ -16,6 +16,12 @@ Rules:
   only (None disables it).
 - No numerical cap on validated findings: every Luna-approved pair is
   published (deduplicated against the ordinary review).
+- Decisions routing (flag-gated SEMDUP_DECISIONS_SCREEN modes) may route
+  retrieved pairs away from Terra BEFORE examination: eco/eco-protected/
+  priority screen low-scoring pairs (recorded as suppressed with
+  completed=False, never verdicts); "order" only reorders, never skips.
+  Screening modes are experimental, default off, and every screened pair
+  is reported with its reason — never a silent drop.
 - Never misrepresents inability as a clean scan: when inference is
   impossible the status is "unavailable"/"degraded" with an explicit
   reason, never "ok with zero findings".
@@ -113,6 +119,20 @@ def run_stage(*, repo_path: Path, repo: str, pr: int,
         outcome["wall_s"] = round(time.monotonic() - t0, 1)
         _persist(run_dir, outcome)
         return outcome
+
+
+def _review_ceiling(ceiling_usd, screen_spend) -> float:
+    """Review budget after confirmed screen spend (same ceiling).
+
+    Screen dollars come out of the whole-PR remainder: the review below
+    can never spend ceiling + screen. Unknown/zero screen spend leaves
+    the ceiling untouched (unknown screen spend is handled by the
+    spend_unknown flag, never by inflating the review budget).
+    """
+    if isinstance(ceiling_usd, (int, float)) and isinstance(
+            screen_spend, (int, float)) and screen_spend:
+        return max(0.0, round(ceiling_usd - screen_spend, 6))
+    return ceiling_usd
 
 
 def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
@@ -338,6 +358,21 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
                 )
                 cached = CACHE.lookup(state_dir, repo, pr, ident, cache=cache_dict)
                 if cached is not None:
+                    # SCAFFOLD-01: never reuse a cached scaffold skip
+                    # from a different rule version (or an unversioned
+                    # legacy row). Re-judge instead; the current rule
+                    # decides afresh.
+                    try:
+                        from codatiel_i2.semdup_dev import editorial_shadow as _ES2
+                        usable = _ES2.scaffold_cache_usable(cached)
+                    except Exception:
+                        # Fail closed: without the rule module loaded we
+                        # cannot validate a cached scaffold verdict, so
+                        # re-judge instead of trusting it.
+                        usable = False
+                    if not usable:
+                        still_new.append(p)
+                        continue
                     rebound = CACHE.rebind_row(cached, Path(merged["db"]), repo, pr, head_rev)
                     if rebound is not None:
                         # Validate suggestion still applicable at current head
@@ -353,6 +388,16 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
             new_pairs = still_new
         except Exception:
             # Cache is best-effort; never break judging.
+            pass
+        # SIGNAL-01 B1: stamp the actually-examined list in
+        # credibility order. The rank hashed into each id equals the
+        # emitted rank. Ids are correlation labels only — never
+        # continuation/cache key inputs.
+        try:
+            from codatiel_i2.semdup_dev import pairing as _PA
+            _PA.stamp_pairs(new_pairs, repo=repo, pr=pr, base_rev=base_rev,
+                            head_rev=head_rev)
+        except Exception:
             pass
         # Keep continuation and cache hits separate for publication policy
         reused_rows = list(continuation_reused)
@@ -389,6 +434,19 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
                                     head_rev, cont_buf)
                 cont_buf.clear()
             if row.get("terra_tool_calls") or row.get("luna_tool_calls"):
+                return
+            # SCAFFOLD-01 rows never enter the cross-revision cache:
+            # the deterministic rule is expected to evolve, and a
+            # cached skip must not outlive its rule version. Same-head
+            # retries still reuse them via continuation (version-gated
+            # in _partition_new).
+            try:
+                from codatiel_i2.semdup_dev import editorial_shadow as _ES2
+            except Exception:
+                _ES2 = None
+            if _ES2 is None or not _ES2.scaffold_cacheable(row):
+                # Fail closed (including on unreadable import): scaffold
+                # rows never enter the cross-revision cache.
                 return
             # COST-01B: persist to cross-revision cache as well.
             try:
@@ -427,13 +485,105 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
             except Exception:
                 pass
 
+        # MIRROR-01 seeds: same-revision published verdicts from the
+        # continuation record only. Cross-revision cache hits are
+        # deliberately NOT seeds: a cached twin may already be
+        # delivered, and delivery dedup is direction-sensitive, so
+        # preempting a fresh reverse pair with a delivered twin would
+        # suppress the only deliverable direction. Reused cache hits
+        # still collapse against fresh publications in the post-hoc
+        # _dedup_mirrors below, preserving the old delivery behavior.
+        # Rejections never seed a skip.
+        known_published = mirror_seed_keys(continuation_reused)
+        # DECISIONS screening (flag-gated, default off): cheap Decisions
+        # pre-screen routes low-scoring pairs away from Terra (screening
+        # modes), or reorders pairs production-first with no calls and no
+        # skips ("order" mode). Screened rows are recorded as suppressed
+        # with completed=False and are never cacheable (see
+        # cache.is_completed_row); the flag being off (or any screen
+        # failure) yields the exact baseline pair list. Confirmed screen
+        # spend comes OUT of the review ceiling below (same budget); the
+        # review never spends ceiling + screen.
+        screen_out = {"advanced": new_pairs, "screened": [],
+                      "screen_spend_usd": 0.0, "screen_spend_unknown": False,
+                      "screen_calls": 0, "screen_failures": 0,
+                      "mode": "off"}
+        _mode = "off"
+        try:
+            from codatiel_i2.semdup_dev import decisions_screen as _DS
+            _mode = _DS.screen_mode()
+            screen_out["mode"] = _mode
+            if _mode != "off" and new_pairs:
+                from codatiel_i2.semdup_dev import oai_dupe as _OD
+                _merged = Path(merged["db"])
+
+                def _ev(_pair: dict) -> tuple:
+                    _evd = _OD.build_pair_evidence(
+                        _merged, _pair.get("target") or {},
+                        _pair.get("counterpart") or {})
+                    if not _evd.get("ok"):
+                        return "", ""
+                    return (_evd["target"]["text"],
+                            _evd["counterpart"]["text"])
+
+                if _mode == "order":
+                    # Ordering-only: no provider calls possible, so no
+                    # ledger or spend sink is constructed.
+                    screen_out = _DS.screen_pairs(
+                        new_pairs, mode=_mode, head_rev=head_rev,
+                        evidence_fn=_ev)
+                    screen_out["mode"] = _mode
+                else:
+                    from codatiel_i2.core import spend as _SP
+                    # Decisions screen is priced with the Luna rate card:
+                    # same model (gpt-6-luna), same tier, same endpoint
+                    # family (/v1/decisions rates match Responses Luna
+                    # prompt-caching rates; output tokens are not charged
+                    # by Decisions and price to $0 in use). The resolved
+                    # card is passed through so the reported total and
+                    # the ledger agree.
+                    try:
+                        import codatiel_i2.providers as _PV
+                        _luna_rate = _PV.resolve_backend("luna")
+                        _luna_card = (_luna_rate.get(
+                            "rate_usd_per_mtok") or {})
+                        _screen_ledger = _SP.SpendLedger(
+                            rate=_luna_card,
+                            rate_status=_luna_rate.get("rate_status",
+                                                       "unconfirmed"))
+                    except Exception:
+                        _luna_card = {}
+                        _screen_ledger = _SP.SpendLedger()
+                    _screen_ledger.attach_sink(
+                        run_dir / "spend_semdup_decisions.jsonl")
+                    screen_out = _DS.screen_pairs(
+                        new_pairs, mode=_mode, head_rev=head_rev,
+                        evidence_fn=_ev, ledger=_screen_ledger,
+                        ceiling_remaining=(ceiling_usd if isinstance(
+                            ceiling_usd, (int, float)) else None),
+                        rate=_luna_card or None)
+                    screen_out["mode"] = _mode
+                    if screen_out.get("screen_error"):
+                        pass  # surfaced in the decisions_screen block below
+        except Exception as exc:
+            screen_out = {"advanced": new_pairs, "screened": [],
+                          "screen_spend_usd": 0.0,
+                          "screen_spend_unknown": False,
+                          "screen_calls": 0, "screen_failures": 0,
+                          "mode": "off",
+                          "screen_error": f"{type(exc).__name__}: "
+                                          f"{str(exc)[:200]}"}
+            _mode = "off"
+        _review_ceiling_usd = _review_ceiling(
+            ceiling_usd, screen_out.get("screen_spend_usd"))
         judged = ES.review_candidate_pairs(
-            new_pairs, repo=repo, repo_path=repo_path,
+            screen_out["advanced"], repo=repo, repo_path=repo_path,
             merged_db=Path(merged["db"]), base_rev=base_rev,
             head_rev=head_rev, head_tree=head_tree, base_tree=base_tree,
-            run_dir=run_dir, ceiling_usd=ceiling_usd,
+            run_dir=run_dir, ceiling_usd=_review_ceiling_usd,
             assess_fn=assess_fn, edit_fn=edit_fn,
-            on_pair=_on_pair, is_stale=is_stale)
+            on_pair=_on_pair, is_stale=is_stale,
+            known_published_keys=known_published, pr=pr)
         if cont_buf:
             _merge_continuation(state_dir, repo, pr, base_rev, head_rev,
                                 cont_buf)
@@ -451,7 +601,44 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
     outcome["spend_luna_usd"] = judged.get("spend_luna_usd")
     outcome["spend_terra_unknown"] = judged.get("spend_terra_unknown", False)
     outcome["spend_luna_unknown"] = judged.get("spend_luna_unknown", False)
+    # DECISIONS: provider-confirmed screen spend joins the run total.
+    # Screen unknown stays unknown, never $0 (same convention as above).
+    _screen_spend = screen_out.get("screen_spend_usd")
+    _screen_unknown = bool(screen_out.get("screen_spend_unknown")) or (
+        bool(screen_out.get("screen_calls")) and _screen_spend is None)
+    if _screen_spend is None:
+        _screen_spend = 0.0 if not screen_out.get("screen_calls") else None
+    outcome["spend_decisions_usd"] = _screen_spend
+    outcome["spend_decisions_unknown"] = bool(_screen_unknown)
+    outcome["decisions_screen"] = {
+        "mode": screen_out.get("mode", "off"),
+        "calls": screen_out.get("screen_calls", 0),
+        "failures": screen_out.get("screen_failures", 0),
+        "screened": len(screen_out.get("screened", [])),
+        "screen_error": screen_out.get("screen_error"),
+        "screen_no_key": bool(screen_out.get("screen_no_key")),
+        "screen_deferred": bool(screen_out.get("screen_deferred")),
+    }
+    _judged_unknown = bool(judged.get("spend_unknown"))
+    if isinstance(outcome["spend_usd"], (int, float)) and isinstance(
+            _screen_spend, (int, float)):
+        outcome["spend_usd"] = round(outcome["spend_usd"] + _screen_spend, 6)
+    elif isinstance(_screen_spend, (int, float)) and _screen_spend:
+        # Screen-only figure is not a run total: keep the run unknown
+        # rather than overwrite an unknown judged total with a partial.
+        outcome["spend_usd"] = round(_screen_spend, 6)
+        outcome["spend_unknown"] = _judged_unknown or outcome.get(
+            "spend_unknown", False)
+    if _screen_unknown:
+        outcome["spend_unknown"] = True
     outcome["preflight_usd"] = judged.get("preflight_usd")
+    # MIRROR-01 / SCAFFOLD-01 savings (estimates labeled _est).
+    for prefix in ("mirror", "scaffold"):
+        outcome[f"{prefix}_skipped"] = judged.get(f"{prefix}_skipped", 0)
+        outcome[f"{prefix}_saved_usd_est"] = judged.get(
+            f"{prefix}_saved_usd_est")
+        outcome[f"{prefix}_saved_wall_s_est"] = judged.get(
+            f"{prefix}_saved_wall_s_est")
     outcome["skipped"].extend(judged.get("skipped", []))
     if not judged.get("ok") or judged.get("stage") in (
             "backends_unavailable",):
@@ -474,9 +661,22 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
     new_rows = [r for r in judged.get("pairs", []) if isinstance(r, dict)]
     published = list(judged.get("published", []))
     suppressed = list(judged.get("suppressed", []))
+    # DECISIONS-03: screened rows rejoin as suppressed (never examined,
+    # never cached). They keep their stamped pair_id/pair_rank so the
+    # telemetry sink can attribute them.
+    for r in screen_out.get("screened", []):
+        if isinstance(r, dict):
+            suppressed.append(ES._suppressed_row(r))
+    # SIGNAL-01 B1: reused rows are not examinations of this run —
+    # their spend was attributed when originally judged. Drop stale
+    # correlation labels (a cached id encodes the old head/rank and
+    # must never resurface under a new revision).
     for r in continuation_reused:
         if not isinstance(r, dict):
             continue
+        r = dict(r)
+        r.pop("pair_id", None)
+        r.pop("pair_rank", None)
         if r.get("path") == "published":
             published.append(ES._public_row(r))
         else:
@@ -484,6 +684,9 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
     for r in cache_hits:
         if not isinstance(r, dict):
             continue
+        r = dict(r)
+        r.pop("pair_id", None)
+        r.pop("pair_rank", None)
         if r.get("path") == "published":
             published.append(ES._public_row(r))
         else:
@@ -514,6 +717,13 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
             "pairs_total": len(pairs),
             "pairs_examined": examined_pairs,
             "pairs_reused": len(reused_rows),
+        "pairs_mirror_skipped": int(outcome.get("mirror_skipped") or 0),
+        "pairs_scaffold_skipped": int(
+            outcome.get("scaffold_skipped") or 0),
+        "pairs_scaffold_reused": sum(
+            1 for r in list(continuation_reused)
+            if isinstance(r, dict)
+            and r.get("reason") == "scaffold_setup"),
             "skipped": list(outcome["skipped"]),
         },
         "editorial": {"published": len(published),
@@ -529,6 +739,18 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
                   "budget guard" if guard_stops else "")
     reused_note = (f" (+{len(reused_rows)} reused prior verdicts)"
                    if reused_rows else "")
+    mirror_n = int(outcome.get("mirror_skipped") or 0)
+    mirror_note = (f"; {mirror_n} mirror(s) skipped pre-examination"
+                   if mirror_n else "")
+    scaffold_n = int(outcome.get("scaffold_skipped") or 0)
+    scaffold_note = (f"; {scaffold_n} scaffolding pair(s) skipped "
+                     "pre-examination" if scaffold_n else "")
+    reused_scaffold_n = sum(
+        1 for r in list(continuation_reused)
+        if isinstance(r, dict) and r.get("reason") == "scaffold_setup")
+    if reused_scaffold_n:
+        scaffold_note += (f" (+{reused_scaffold_n} reused prior "
+                          "scaffolding verdicts)")
     # Any retrieval failure means the delta was only partially examined:
     # degraded, never a clean-looking zero.
     if retrieval_failures:
@@ -539,7 +761,7 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
                              f"{len(published)} approved; "
                              f"{retrieval_failures} target(s) failed "
                              "retrieval and were not examined"
-                             f"{skip_summary}")
+                             f"{skip_summary}{mirror_note}{scaffold_note}")
     else:
         outcome["status"] = "ok"
         outcome["coverage"] = ("partial"
@@ -547,15 +769,69 @@ def _run(*, repo_path, repo, pr, base_rev, head_rev, run_dir,
         outcome["reason"] = (f"examined {examined_targets} targets, "
                              f"{examined_pairs} pairs{reused_note}; "
                              f"{len(published)} approved"
-                             f"{skip_summary}{guard_note}")
+                             f"{skip_summary}{guard_note}{mirror_note}{scaffold_note}")
+    _screened_n = len(screen_out.get("screened", []))
+    _screening_mode = screen_out.get("mode", "off") in (
+        "eco", "eco-protected", "priority")
+    if _screened_n and _screening_mode:
+        # Screening suppressed pairs without examining them: that is a
+        # real coverage gap, never a clean full scan.
+        outcome["coverage"] = "partial"
+        outcome["reason"] += (f"; {_screened_n} decisions-screened "
+                              f"(not examined, mode "
+                              f"{screen_out.get('mode')})")
     # Dedup against the ordinary review's advisory anchors.
     published, dups = _dedup(run_dir, published)
     suppressed.extend(dups)
+    if screen_out.get("mode", "off") != "off":
+        try:
+            published = _order_published(published)
+        except Exception:
+            pass  # presentation reorder must never lose findings
     outcome["published"] = published
     outcome["suppressed"] = suppressed
+    # SIGNAL-01 B4: budget-refusal states over fresh judgments (reused
+    # rows predate the classification and report no status).
+    outcome["budget_refusals"] = judged.get("budget_refusals")
     outcome["wall_s"] = round(time.monotonic() - t0, 1)
     _persist(run_dir, outcome)
     return outcome
+
+
+def _order_published(published: list) -> list:
+    """DECISIONS-04 §6: presentation order follows demonstrated importance
+    signals only — never an assigned severity. Production pairs (neither
+    side test-marked) first, Luna KEEP before REVISE, otherwise the
+    examination order is preserved (stable sort). Not a severity label:
+    a verified bypass and a stylistic note keep their own verdicts; the
+    bypass merely surfaces first. Applied only when Decisions routing is
+    enabled; flag off preserves the exact baseline order."""
+    try:
+        from codatiel_i2.semdup_dev import decisions_screen as _DS
+        test_of = _DS.pair_test_involved
+    except Exception:
+        return list(published)
+
+    def _decision_rank(row) -> int:
+        try:
+            d = str((row or {}).get("decision") or "").upper()
+        except Exception:
+            return 2
+        if d == "KEEP":
+            return 0
+        if d == "REVISE":
+            return 1
+        return 2
+
+    def _key(row) -> tuple:
+        try:
+            pair = {"target": (row or {}).get("target"),
+                    "counterpart": (row or {}).get("counterpart")}
+            test = test_of(pair)
+        except Exception:
+            test = False
+        return (1 if test else 0, _decision_rank(row))
+    return sorted(published, key=_key)
 
 
 def _ensure_base(IX, repo_path, repo, rev, state_dir,
@@ -574,20 +850,52 @@ def _ensure_base(IX, repo_path, repo, rev, state_dir,
                 "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
 
+def mirror_seed_keys(reused_rows) -> dict[str, str]:
+    """Unordered keys of established published verdicts for MIRROR-01.
+
+    Only rows with path == "published" seed a pre-examination skip;
+    rejections, drops, budget stops and stale rows never do. Never
+    raises: garbage in, empty set out.
+    """
+    known: dict[str, str] = {}
+    try:
+        items = list(reused_rows or [])
+    except Exception:
+        return known
+    try:
+        from codatiel_i2.semdup_dev import editorial_shadow as _ES
+    except Exception:
+        return known
+    for r in items:
+        try:
+            if not isinstance(r, dict) or r.get("path") != "published":
+                continue
+            t = r.get("target") or {}
+            c = r.get("counterpart") or {}
+            if not t or not c:
+                continue
+            known[_ES.unordered_mirror_key(t, c)] = (
+                f"{t.get('path')}::{t.get('symbol')} -> "
+                f"{c.get('path')}::{c.get('symbol')}")
+        except Exception:
+            continue
+    return known
+
+
 def _dedup_mirrors(published: list) -> tuple[list, list]:
     """Collapse A->B / B->A double publications to the first row.
 
     Both directions describe the same shared code; emailing both is
     noise. Returns (kept, mirrors) where mirrors carry the kept
-    direction for traceability.
+    direction for traceability. Key definition is shared with the
+    pre-examination skip (MIRROR-01).
     """
+    from codatiel_i2.semdup_dev import editorial_shadow as _ES
     seen: set[str] = set()
     kept, mirrors = [], []
     for row in published:
         t, c = row.get("target") or {}, row.get("counterpart") or {}
-        a = f"{t.get('path')}::{t.get('symbol')}"
-        b = f"{c.get('path')}::{c.get('symbol')}"
-        key = "~~".join(sorted((a, b)))
+        key = _ES.unordered_mirror_key(t, c)
         if key in seen:
             mirrors.append({**row, "path": "suppressed",
                             "reason": "mirror_of_published",
@@ -793,7 +1101,12 @@ def _merge_continuation(state_dir: Path, repo: str, pr: int,
             t, c = row.get("target") or {}, row.get("counterpart") or {}
             if not t.get("path") or not c.get("path"):
                 continue
-            known[_pair_key(t, c)] = row
+            # SIGNAL-01 B1: continuation stores verdicts, not run
+            # correlation labels (rank/order may shift on re-drive).
+            stored = dict(row)
+            stored.pop("pair_id", None)
+            stored.pop("pair_rank", None)
+            known[_pair_key(t, c)] = stored
         if known:
             _save_continuation(state_dir, repo, pr, base_rev, head_rev,
                                known)
@@ -807,13 +1120,24 @@ def _partition_new(pairs: list[dict], known: dict) -> tuple[list, list]:
     Rows that were recorded as model verdicts but carry a spending-guard
     refusal in their detail were never judged: they are re-judged, never
     reused. (Older records predate refusal classification.)
+    Scaffold skips recorded under an older rule version are likewise
+    re-judged: the deterministic rule may have changed.
     """
+    try:
+        from codatiel_i2.semdup_dev import editorial_shadow as _ES
+        rule_version = str(_ES.SCAFFOLD_RULE)
+    except Exception:
+        rule_version = ""
     new_pairs, reused = [], []
     for p in pairs:
         key = _pair_key(p.get("target") or {}, p.get("counterpart") or {})
         row = known.get(key)
         if (isinstance(row, dict)
                 and not _mislabeled_refusal(row)):
+            if (row.get("reason") == "scaffold_setup"
+                    and row.get("_scaffold_rule") != rule_version):
+                new_pairs.append(p)
+                continue
             row = dict(row)
             row["reused"] = True
             reused.append(row)

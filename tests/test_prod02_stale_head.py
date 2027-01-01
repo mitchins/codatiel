@@ -121,12 +121,12 @@ def test_stale_event_dropped_when_gh_unreachable(cfg_store, chain,
     assert row["decision"] == "skipped:stale_head", row
     assert row["cost_usd"] == 0.0
     assert spy.calls == []
-    # Forward head, gh down: still reviews (availability preserved).
+    # Forward head, gh down: a review still runs. No implicit email grant.
     row = _ingest(cfg, store,
                    pr_event("synchronize", 23, chain["B"], chain["C"]),
                    "e2", **kw)
     assert row["decision"] == "completed", row
-    assert len(spy.calls) == 1
+    assert spy.calls == [] and "Email off" in row["reason"]
     _no_publication(store)
 
 

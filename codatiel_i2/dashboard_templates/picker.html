@@ -1,0 +1,128 @@
+{% if saved %}<p role="status" class="ok">Permissions saved. Changes apply before the next review or delivery.</p>{% endif %}
+{% if not settings.get("available") and settings.get("note") %}<p role="alert" class="err">{{ settings.note }}</p>{% endif %}
+{% if scan.get("recipients") and not scan.get("email_granted") %}<p class="note">Email is configured but no repository has consent to send to this destination. Migrating from the beta requires a separate email opt-in.</p>{% endif %}
+{% if issue %}<p role="alert" class="err">{{ issue }}</p>{% endif %}
+{% if scan.get("paused") %}<p class="warn">Reviews are paused in <a href="/settings">Settings</a>.</p>{% endif %}
+{% if poll.state in ["error", "stale"] %}<p class="warn">Worker {{ poll.state }}. <a href="/overview">Check the last scan</a>.</p>{% endif %}
+{% for group in groups %}
+<form class="picker" method="post" action="/repos">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="revision" value="{{ group.revision }}">
+  <input type="hidden" name="org" value="{{ group.key }}">
+  <div class="bar"><h2>{{ group.name }}</h2>
+  {% if scan.get("revisions", {}).get(group.key) == group.revision and not issue and poll.state == "running" %}
+  <span class="chip reviewed">Worker confirmed</span>
+  {% else %}<span class="chip blocked">Awaiting worker confirmation</span>{% endif %}</div>
+  <p class="note">GitHub access covers {{ group.repos|length }} available repositories.
+  {% if not group.all_access %}Organisation-wide access requires an unrestricted GitHub App installation.
+  {% if group.mode == 'all' %}Coverage is partial. Reviews resume as GitHub access returns.{% endif %}
+  {% else %}The installation includes future repositories.{% endif %}</p>
+  <fieldset class="modes"><legend>Which repositories should Codatiel review?</legend>
+    {% for key, name, help in [
+       ("none","None","Stay connected without checking pull requests, reviewing or publishing."),
+       ("selected","Selected repositories","Only the repositories you tick. New repositories stay off."),
+       ("all","All in this organisation (including future repos)","Includes new private repositories. Their reviews can incur costs.") ] %}
+    <label><input type="radio" name="mode" value="{{ key }}" {% if key == group.mode %}checked{% endif %}
+      {% if key == 'all' and not group.all_access and group.mode != 'all' %}disabled{% endif %}>
+      <span><strong>{{ name }}</strong><small>{{ help }}</small></span></label>
+    {% endfor %}
+  </fieldset>
+  {% if group.mode != "all" %}
+  <label class="consent" hidden><input type="checkbox" name="confirm" value="yes">
+    I agree to review current and future repositories in {{ group.name }}.</label>
+  {% endif %}
+  <div class="bar"><h3>Review and publishing permissions</h3>
+    <button type="button" class="secondary bulk" hidden>Select all current</button></div>
+  <p class="note">Each new repository starts with publishing off. GitHub findings and status comments are visible to everyone with PR access.</p>
+  {% if not scan.get("comments") %}<p class="note">GitHub posting is off at the worker.</p>{% endif %}
+  {% if scan.get("transport") == "smtp2go" and scan.get("recipients") and scan.get("sender") %}
+    <p>Email from {{ scan.sender }} to <strong>{{ scan.recipients|join(", ") }}</strong></p>
+  {% else %}<p class="note">Email sending is off. No email will be sent.</p>{% endif %}
+  <div class="repo-list">
+  {% for r in group.repos %}
+    {% if r.hold %}<p class="warn"><strong>{{ r.name }} is on hold.</strong> {{ r.hold }}</p>
+    {% else %}
+    <div class="repo">
+      <label><input type="checkbox" name="selected" value="{{ r.id }}" aria-label="Review {{ r.name }}"
+        {% if r.enabled %}checked{% endif %}><span><strong>{{ r.name }}</strong> <small>{{ "Private" if r.private else "Public" }}</small></span></label>
+      {% for key, title in [("findings","GitHub findings"), ("status","Status comments"), ("email","Email")] %}
+      <label><input type="checkbox" name="{{ key }}" value="{{ r.id }}" aria-label="{{ title }} for {{ r.name }}"
+        {% if r[key] %}checked{% endif %}
+        {% if not r[key] and ((key != "email" and not scan.get("comments")) or
+            (key == "email" and (scan.get("transport") != "smtp2go" or not scan.get("recipients") or not scan.get("sender")))) %}data-unavailable="true" disabled{% endif %}>{{ title }}</label>
+      {% endfor %}
+    </div>
+    {% endif %}
+  {% else %}<p>No repositories available yet.</p>{% endfor %}
+  </div>
+  <p class="note">Reviews send relevant code to OpenAI. Unchanged PRs from before consent wait for a push. Drafts wait for readiness.
+  {% if settings.get('available') %}Cumulative budget USD ${{ "%.2f"|format(settings.monthly_effective_usd) }}.
+  {% if settings.per_pr_effective_usd %}Up to ${{ "%.2f"|format(settings.per_pr_effective_usd) }} per review.{% endif %}
+  {% if settings.daily_effective_usd %}Daily limit ${{ "%.2f"|format(settings.daily_effective_usd) }}, resetting at midnight UTC.{% endif %}{% endif %}
+  <a href="/settings">Review limits and delivery settings</a></p>
+  <details class="preview"><summary>Preview a new private repository</summary>
+    <p><strong>If {{ group.name }} adds a repository</strong></p>
+    <p class="projection"></p>
+    <p class="note">This preview makes no changes and incurs no charges.</p>
+  </details>
+  <div class="bar actions">
+    <output aria-live="polite" aria-atomic="true"></output>
+    <button type="submit" disabled>Save permissions</button>
+  </div>
+  <noscript>Enable JavaScript to change repository permissions.</noscript>
+</form>
+{% endfor %}
+<script>
+for (const form of document.querySelectorAll('.picker')) {
+  const rows = Array.from(form.querySelectorAll('.repo'));
+  const bulk = form.querySelector('.bulk');
+  const consent = form.querySelector('.consent');
+  const selected = new Set(rows.filter(r => r.querySelector('[name=selected]').checked &&
+      form.elements.mode.value === 'selected').map(r => r.querySelector('[name=selected]').value));
+  function render() {
+    const mode = form.elements.mode.value;
+    const fixed = mode === 'selected';
+    if (mode === 'none') selected.clear();
+    bulk.hidden = !fixed || !rows.length;
+    bulk.textContent = selected.size === rows.length ? 'Clear selection' : 'Select all current (' + rows.length + ')';
+    if (consent) {
+      consent.hidden = mode !== 'all';
+      form.elements.confirm.required = !consent.hidden;
+      if (consent.hidden) form.elements.confirm.checked = false;
+    }
+    let count = 0, publishing = 0;
+    for (const row of rows) {
+      const [review,...channels] = row.querySelectorAll('input');
+      review.disabled = !fixed;
+      review.checked = mode === 'all' || (fixed && selected.has(review.value));
+      if (review.checked) count++;
+      for (const input of channels) {
+        input.disabled = !review.checked || !!input.dataset.unavailable;
+        if (!review.checked) input.checked = false;
+      }
+      if (channels.some(ch => ch.checked)) publishing++;
+    }
+    form.querySelector('output').textContent = count + ' of ' + rows.length + ' monitored · ' +
+        publishing + ' with publishing enabled. ' + (mode === 'all' ?
+        'New repos get reviews only.' : 'New repos stay off.');
+    form.querySelector('.projection').textContent = mode === 'all' ?
+      'Reviews on · Publishing off. New pull requests can incur review costs. Results stay in Codatiel.' :
+      'Reviews off · Publishing off. Even if GitHub grants access, your selection stays the same.';
+    form.querySelector('[type=submit]').disabled = false;
+  }
+  form.addEventListener('change', event => {
+    const input = event.target;
+    if (input.name === 'selected') {
+      if (input.checked) selected.add(input.value);
+      else selected.delete(input.value);
+    }
+    render();
+  });
+  bulk.addEventListener('click', () => {
+    if (selected.size === rows.length) selected.clear();
+    else for (const row of rows) selected.add(row.querySelector('[name=selected]').value);
+    render();
+  });
+  render();
+}
+</script>

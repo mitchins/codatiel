@@ -1,9 +1,7 @@
-"""GitHub App authentication for the v0.1.0 watcher (read-only).
+"""GitHub App authentication for repository discovery and the worker.
 
-Account-wide private App installed on the owner account with read-only
-repository metadata, contents and pull-request permissions. Nothing here
-can write: installation tokens inherit the App's read-only grants, and
-every caller in this repo uses GET / clone / fetch only.
+Installation tokens inherit the App's grants. Comment publication needs
+write access in GitHub as well as explicit in-product permission.
 
 Credential inputs (environment only, never committed):
   GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY (inline PEM, \\n-escaped ok) or
@@ -74,15 +72,24 @@ def mint_installation_token(installation_id: int, app_jwt: str) -> dict:
 def list_installation_repos(install_token: str) -> list[dict]:
     """All repos visible to the installation (paginated)."""
     out: list[dict] = []
+    expected = None
     page = 1
     while True:
         data = _api("GET", f"/installation/repositories?per_page=100&page={page}",
                     bearer=install_token)
-        repos = data.get("repositories", []) if isinstance(data, dict) else []
+        repos = data.get("repositories") if isinstance(data, dict) else None
+        if not isinstance(repos, list):
+            raise ValueError("Incomplete installation inventory")
+        if page == 1:
+            expected = data.get("total_count")
+        if data.get("total_count") != expected:
+            raise ValueError("Installation changed during discovery")
         out.extend(repos)
         if len(repos) < 100:
             break
         page += 1
+    if expected is not None and expected != len(out):
+        raise ValueError("Incomplete installation inventory")
     return out
 
 
