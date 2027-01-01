@@ -5,7 +5,8 @@
     python3 ascii_anim.py --loop   # keep idling until Ctrl-C
 
 Prints the plain logo with no escape codes when stdout is not a terminal,
-or when TERM=dumb, NO_COLOR, CI or CODATIEL_NO_ANIM is set.
+or when TERM=dumb, NO_COLOR is non-empty, or CI or CODATIEL_NO_ANIM
+is present. Narrow interactive terminals show only the name.
 """
 import itertools
 import os
@@ -14,15 +15,15 @@ import signal
 import sys
 import time
 
-WORD = "codatiel"
+WORD = "Codatiel"
 
 
-def frame(crest="//", eye="o", word=WORD):
-    return f"   {crest:<2}\n  ({eye} >  {word}"
+def frame(crest=r"\\", eye="o", word=WORD):
+    return f"   {crest:<2}\n  / {eye}>  {word}\n /_*/"
 
 
 def intro():
-    for crest in ("  ", "/ ", "//"):
+    for crest in ("  ", "\\ ", r"\\"):
         yield frame(crest, word=""), 0.12
     for i in range(1, len(WORD) + 1):
         yield frame(word=WORD[:i]), 0.06
@@ -30,7 +31,7 @@ def intro():
 
 def idle():
     yield frame(), 1.6
-    for crest in ("||", "\\\\", "||"):  # crest perks
+    for crest in ("||", "//", "||"):  # crest perks
         yield frame(crest), 0.09
     yield frame(), 1.2
     yield frame(eye="-"), 0.12          # blink
@@ -41,12 +42,14 @@ def should_animate(out):
     return (
         out.isatty()
         and env.get("TERM", "dumb") != "dumb"
-        and not any(env.get(k) for k in ("NO_COLOR", "CI", "CODATIEL_NO_ANIM"))
+        and not env.get("NO_COLOR")
+        and "CI" not in env
+        and "CODATIEL_NO_ANIM" not in env
     )
 
 
 def play(loop=False, out=sys.stdout):
-    if shutil.get_terminal_size().columns < 20:
+    if out.isatty() and shutil.get_terminal_size().columns < 20:
         out.write(WORD + "\n")
         return
     if not should_animate(out):
@@ -62,11 +65,11 @@ def play(loop=False, out=sys.stdout):
     try:
         for n, (text, delay) in enumerate(seq):
             if n:
-                out.write("\x1b[1A\r")  # back to the top line
+                out.write("\x1b[2A\r")  # back to the top line
             out.write("\x1b[2K" + text.replace("\n", "\n\x1b[2K"))
             out.flush()
             time.sleep(delay)
-        out.write("\x1b[1A\r\x1b[2K" + frame().replace("\n", "\n\x1b[2K"))
+        out.write("\x1b[2A\r\x1b[2K" + frame().replace("\n", "\n\x1b[2K"))
     except KeyboardInterrupt:
         pass
     finally:

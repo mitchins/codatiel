@@ -42,7 +42,10 @@ where = ["."]
 include = ["codatiel_i2*"]
 
 [tool.setuptools.package-data]
-codatiel_i2 = ["config/*.json", "guidebook_port.md", "dashboard_templates/*.html", "dashboard_templates/*.css"]
+codatiel_i2 = [
+    "config/*.json", "guidebook_port.md",
+    "dashboard_templates/*.html", "dashboard_templates/*.css", "dashboard_templates/*.svg",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

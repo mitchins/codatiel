@@ -1,7 +1,6 @@
-       /  /
-      /  /
-    .------.
-   /        \
-  |    o     >    codatiel
-   \        /     loud agentic code review
-    '------'
+    \  \
+     \__\__
+    /      \
+   /     o  >    Codatiel
+  /   @    /
+ /______.-'

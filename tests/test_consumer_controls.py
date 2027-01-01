@@ -190,6 +190,11 @@ def test_dashboard_keyboard_and_reflow(state, monkeypatch, tmp_path):
             failures = []
             page.on("pageerror", lambda err: failures.append(str(err)))
             page.goto(f"http://127.0.0.1:{port}/")
+            wordmark = page.locator("header .wordmark")
+            assert wordmark.inner_text() == "Codatiel"
+            bird = wordmark.locator("img")
+            assert bird.get_attribute("alt") == ""
+            bird.evaluate("img => img.decode()")
             none = page.get_by_role("radio", name="None", exact=False)
             assert none.is_checked()
             none.focus()

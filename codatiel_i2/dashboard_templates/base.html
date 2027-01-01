@@ -2,6 +2,8 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{ title }} — Codatiel operator</title>
+{% set favicon %}{% include "logo-16.svg" %}{% endset %}
+<link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml,{{ favicon|urlencode }}">
 {% if refresh %}<meta http-equiv="refresh" content="{{ refresh }}">{% endif %}
 <style>
 body{font-family:system-ui,sans-serif;max-width:76rem;margin:2rem auto;
@@ -21,11 +23,8 @@ border-radius:.6em;font-size:.85em;background:#eee}
 {% include "theme.css" %}
 </style></head><body>
 <a href="#content" class="skip">Skip to main content</a>
-<header><strong class="wordmark"><svg width="26" height="28" viewBox="0 0 28 30" aria-hidden="true">
-<path d="M10 10Q6 8 5 1L13 7 12 1Q19 4 19 10" fill="#d59605"/>
-<path fill="currentColor" d="M2 28 6 16a9 9 0 0 1 18-1v1h-4c0 8-8 11-18 12Z"/>
-<path d="M23 12q5 1 4 7l-5-3" fill="#d59605"/>
-<circle cx="18" cy="12" r="1.6" fill="white"/><circle cx="13" cy="16" r="2.9" fill="#eeb331"/></svg>Codatiel</strong>
+{% set logo %}{% include "logo.svg" %}{% endset %}
+<header><strong class="wordmark"><img src="data:image/svg+xml,{{ logo|urlencode }}" alt="" width="28" height="28">Codatiel</strong>
 <nav aria-label="Main">{% for label, href in nav %}<a href="{{ href }}"{% if label==title %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav></header>
 <main id="content">
 <h1>{{ title }}</h1>
