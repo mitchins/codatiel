@@ -18,6 +18,7 @@ Status notes (see AGENTS.md):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 from dataclasses import dataclass, field
@@ -55,6 +56,174 @@ def ensure_local_tracing() -> None:
     """Disable SDK cloud tracing. Forensic traces stay local, always."""
     agents = require_sdk()
     agents.set_tracing_disabled(True)
+
+
+@contextlib.contextmanager
+def review_event_loop():
+    """Run all model calls for one review on one coherent asyncio loop.
+
+    Prebuilt adapters (local OpenAI-compatible clients, Anthropic SDK clients, etc.)
+    bind HTTP connection pools to the loop where they first perform I/O.  Calling
+    ``asyncio.run`` separately for investigation and finalization closes that loop
+    and leaves the adapter's pool unusable on the next call.  A review therefore
+    owns one loop for every inference request it makes (investigation, retries,
+    delegated sweeps and finalization); the loop is always closed afterwards.
+    """
+    loop = asyncio.new_event_loop()
+    previous = None
+    try:
+        try:
+            previous = asyncio.get_event_loop_policy().get_event_loop()
+        except Exception:
+            previous = None
+    except Exception:
+        previous = None
+    try:
+        asyncio.set_event_loop(loop)
+        yield loop
+    finally:
+        try:
+            asyncio.set_event_loop(previous)
+        except Exception:
+            pass
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        try:
+            loop.close()
+        except Exception:
+            pass
+
+
+_RECORDING_CHAT_MODEL_CLASS = None
+
+
+def _recording_chat_model_class():
+    """OpenAI ChatCompletions model base that retains provider finish_reason.
+
+    The SDK maps a ChatCompletion to ModelResponse without exposing
+    finish_reason.  We retain it (by ordered call) so the service can
+    distinguish output-length exhaustion from invalid output or an
+    infrastructure failure.  The wrapper is generic to every chat-completions
+    adapter (local Gemma, DeepSeek, GLM, etc.), never Qwen-specific.
+    """
+    global _RECORDING_CHAT_MODEL_CLASS
+    if _RECORDING_CHAT_MODEL_CLASS is not None:
+        return _RECORDING_CHAT_MODEL_CLASS
+    require_sdk()
+    from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
+
+    class _RecordingChatCompletionsModel(OpenAIChatCompletionsModel):
+        def __init__(self, *args: Any, **kwargs: Any):
+            super().__init__(*args, **kwargs)
+            self._provider_finish_reasons: list[dict[str, Any]] = []
+            self._provider_performance: list[dict[str, Any]] = []
+
+        async def _fetch_response(self, *args: Any, **kwargs: Any) -> Any:
+            response = await super()._fetch_response(*args, **kwargs)
+            if not isinstance(response, tuple):
+                try:
+                    for choice in (getattr(response, "choices", None) or []):
+                        self._provider_finish_reasons.append({
+                            "response_id": getattr(response, "id", None),
+                            "finish_reason": getattr(choice, "finish_reason", None),
+                        })
+                    usage = getattr(response, "usage", None)
+                    if usage is not None:
+                        self._provider_performance.append({
+                            "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                            "completion_tokens": getattr(usage, "completion_tokens", None),
+                            "prefill_tps": getattr(usage, "prompt_tokens_per_second", None),
+                            "decode_tps": getattr(usage, "completion_tokens_per_second", None),
+                            "draft_tokens": getattr(usage, "draft_tokens", None),
+                            "draft_tokens_accepted": getattr(usage, "draft_tokens_accepted", None),
+                        })
+                except Exception:
+                    pass
+            return response
+
+    _RECORDING_CHAT_MODEL_CLASS = _RecordingChatCompletionsModel
+    return _RECORDING_CHAT_MODEL_CLASS
+
+
+def provider_finish_snapshot(model: Any) -> dict[str, Any]:
+    """Snapshot provider finish/termination metadata across wrapper chain."""
+    reasons: list[dict[str, Any]] = []
+    seen_lists: set[int] = set()
+    term: dict[str, str] = {}
+    seen_models: set[int] = set()
+    current = model
+    while current is not None and id(current) not in seen_models:
+        seen_models.add(id(current))
+        bucket = getattr(current, "_provider_finish_reasons", None)
+        if isinstance(bucket, list) and id(bucket) not in seen_lists:
+            seen_lists.add(id(bucket))
+            for entry in bucket:
+                if isinstance(entry, dict):
+                    reasons.append(dict(entry))
+        tb = getattr(current, "_termination_by_response", None)
+        if isinstance(tb, dict):
+            term.update({str(k): str(v) for k, v in tb.items()})
+        current = getattr(current, "_model", None)
+    return {"chat_finish_reasons": reasons, "termination_by_response": term}
+
+
+def provider_finish_delta(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    """Return newly observed finish/termination reasons between two snapshots."""
+    out: list[str] = []
+    before_chat = before.get("chat_finish_reasons") or []
+    after_chat = after.get("chat_finish_reasons") or []
+    for entry in after_chat[len(before_chat):]:
+        fr = entry.get("finish_reason") if isinstance(entry, dict) else entry
+        if fr is not None:
+            out.append(str(fr))
+    before_tb = before.get("termination_by_response") or {}
+    after_tb = after.get("termination_by_response") or {}
+    for rid, value in after_tb.items():
+        if rid not in before_tb:
+            out.append(str(value))
+    return out
+
+
+def provider_performance_snapshot(model: Any) -> list[dict[str, Any]]:
+    """Chronological provider throughput records across the wrapper chain."""
+    rows: list[dict[str, Any]] = []
+    seen_lists: set[int] = set()
+    seen_models: set[int] = set()
+    current = model
+    while current is not None and id(current) not in seen_models:
+        seen_models.add(id(current))
+        bucket = getattr(current, "_provider_performance", None)
+        if isinstance(bucket, list) and id(bucket) not in seen_lists:
+            seen_lists.add(id(bucket))
+            rows.extend(dict(x) for x in bucket if isinstance(x, dict))
+        current = getattr(current, "_model", None)
+    return rows
+
+
+def summarize_provider_performance(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Weighted prefill/decode tokens/s and DFlash/spec acceptance summary."""
+    def weighted(key_tokens: str, key_tps: str) -> float | None:
+        pairs = [(r.get(key_tokens), r.get(key_tps)) for r in rows]
+        pairs = [(float(a), float(b)) for a, b in pairs
+                 if isinstance(a, (int, float)) and isinstance(b, (int, float)) and a > 0]
+        total = sum(a for a, _ in pairs)
+        return round(sum(a * b for a, b in pairs) / total, 2) if total else None
+    draft = sum(int(r.get("draft_tokens") or 0) for r in rows)
+    accepted = sum(int(r.get("draft_tokens_accepted") or 0) for r in rows)
+    pts = [r.get("prompt_tokens") for r in rows if isinstance(r.get("prompt_tokens"), int)]
+    cts = [r.get("completion_tokens") for r in rows if isinstance(r.get("completion_tokens"), int)]
+    return {
+        "requests_with_performance": len([r for r in rows if r.get("prefill_tps") is not None or r.get("decode_tps") is not None]),
+        "prefill_tps_weighted": weighted("prompt_tokens", "prefill_tps"),
+        "decode_tps_weighted": weighted("completion_tokens", "decode_tps"),
+        "draft_tokens": draft,
+        "draft_tokens_accepted": accepted,
+        "draft_acceptance_pct": round(100.0 * accepted / draft, 2) if draft else None,
+        "max_prompt_tokens": max(pts) if pts else None,
+        "max_completion_tokens": max(cts) if cts else None,
+    }
 
 
 @dataclass
@@ -578,8 +747,7 @@ def gemma_model(*, model: str, base_url: str | None = None,
     """Local Gemma backend: OpenAI-compatible endpoint via the SDK's chat model."""
     import os
     ensure_local_tracing()
-    agents = require_sdk()
-    from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
+    require_sdk()
     try:
         from openai import AsyncOpenAI
     except Exception as exc:
@@ -590,7 +758,7 @@ def gemma_model(*, model: str, base_url: str | None = None,
         base += "/v1"
     key = api_key or os.environ.get("GEMMA_API_KEY") or "local"
     client = AsyncOpenAI(base_url=base, api_key=key)
-    return OpenAIChatCompletionsModel(model=model, openai_client=client)
+    return _recording_chat_model_class()(model=model, openai_client=client)
 
 
 def deepseek_model(*, model: str = "deepseek-flash",
@@ -619,7 +787,6 @@ def deepseek_model(*, model: str = "deepseek-flash",
     import os
     ensure_local_tracing()
     require_sdk()
-    from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
     try:
         from openai import AsyncOpenAI
     except Exception as exc:
@@ -631,7 +798,7 @@ def deepseek_model(*, model: str = "deepseek-flash",
         raise RuntimeError("DEEPSEEK_API_KEY is not set")
     client = AsyncOpenAI(base_url=base, api_key=key)
 
-    class DeepSeekModel(OpenAIChatCompletionsModel):
+    class DeepSeekModel(_recording_chat_model_class()):
         provider_usage_details = True
 
     return DeepSeekModel(model=model, openai_client=client)
@@ -669,7 +836,6 @@ def glm_model(*, model: str = "glm-5.3-flash",
     import os
     ensure_local_tracing()
     require_sdk()
-    from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
     try:
         from openai import AsyncOpenAI
     except Exception as exc:
@@ -687,7 +853,7 @@ def glm_model(*, model: str = "glm-5.3-flash",
     def _replay_glm(context: Any) -> bool:
         return "glm" in str(getattr(context, "model", "") or "").lower()
 
-    class GLMModel(OpenAIChatCompletionsModel):
+    class GLMModel(_recording_chat_model_class()):
         # Raw probe 2026-10-23 (coding endpoint, fresh key): usage
         # carries prompt_tokens_details.cached_tokens and
         # completion_tokens_details.reasoning_tokens — recorded as
@@ -1173,18 +1339,26 @@ def run_review(*, instructions: str, user_input: str, tools: list[Any],
                model: Any, max_turns: int = 12,
                model_settings: Any = None,
                usage_ledger: SpendLedger | None = None,
-               session: Any | None = None) -> Any:
+               session: Any | None = None,
+               event_loop: Any | None = None) -> Any:
     """Run one bounded agentic review through the canonical SDK runtime.
 
     ``session`` is an optional SDK persistent session (REVIEW-DELEGATE-01):
     when given, the run continues that session's thread instead of
     starting a fresh conversation. ``None`` preserves the exact
     standalone behavior.
+
+    ``event_loop`` lets a caller execute investigation and finalization on the
+    same loop so prebuilt adapter HTTP pools stay valid across both phases.
+    ``None`` keeps standalone callers on the historical ``asyncio.run`` path.
     """
-    return asyncio.run(arun_review(
+    coro = arun_review(
         instructions=instructions, user_input=user_input, tools=tools,
         model=model, max_turns=max_turns, model_settings=model_settings,
-        usage_ledger=usage_ledger, session=session))
+        usage_ledger=usage_ledger, session=session)
+    if event_loop is not None:
+        return event_loop.run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 def luna_model_id() -> str:
