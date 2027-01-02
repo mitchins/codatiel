@@ -237,3 +237,59 @@ def test_summary_and_scorecard_projection():
     assert "Track focused" in md
     assert "Adjudicated precision" in md
     assert "Run-to-run variability" not in md
+
+
+def test_scorecard_reliability_reports_parser_repairs():
+    results = [
+        {"track": "focused", "case_id": "a", "model": {"name": "m", "model": "x"},
+         "config": {}, "prompt_version": "focused-review-v2.0",
+         "completed": True, "natural_completion": True, "findings": [],
+         "parser_repaired": True, "outcome_class": "complete",
+         "wall_seconds": 1.0, "prompt_tokens": 10, "generated_tokens": 2,
+         "reasoning_tokens": 0,
+         "score": {"expected_total": 0, "strict_recall": {"hits": 0},
+                   "issue_recall": {"hits": 0}, "counts": {
+                       "expected": 0, "valid_novel": 0, "duplicate": 0,
+                       "incorrect": 0, "unresolved": 0},
+                   "completed": True, "is_silence_control": True,
+                   "silence_correct": True}},
+    ]
+    summary = summarize_results(results)
+    rel = summary["tracks"]["focused"]["reliability"]
+    assert rel["parser_repaired_count"] == 1
+    assert rel["parser_repaired_cases"] == ["a"]
+    md = render_scorecard(summary)
+    assert "parser-repaired 1" in md
+
+
+def test_frozen_v21_config_matches_code():
+    import json
+    from pathlib import Path
+    from codatiel_i2.benchmark import BENCHMARK_VERSION, SCORING_VERSION
+    from codatiel_i2.benchmark.cli import STANDARDISED_CONFIGS
+    from codatiel_i2.benchmark import scoring
+    config = json.loads((Path(__file__).resolve().parent.parent / "benchmark" / "v2.1" / "standardised.json").read_text())
+    assert config["benchmark_version"] == BENCHMARK_VERSION
+    assert config["scoring_version"] == SCORING_VERSION
+    assert config["standardised_config"] == STANDARDISED_CONFIGS
+    assert config["scoring_policy"]["strict"]["line_tolerance"] == scoring.STRICT_LINE_TOLERANCE
+    assert config["scoring_policy"]["issue_level"]["line_tolerance"] == scoring.ISSUE_LINE_TOLERANCE
+    assert config["scoring_policy"]["issue_level"]["near_min_token_overlap"] == scoring.ISSUE_NEAR_MIN_OVERLAP
+    assert config["scoring_policy"]["issue_level"]["semantic_only_token_overlap"] == scoring.ISSUE_TOKEN_OVERLAP
+
+
+def test_reusable_entry_point_help():
+    import subprocess, sys
+    p = subprocess.run([sys.executable, "benchmark/run_model_benchmark.py", "--help"],
+                       cwd=Path(__file__).resolve().parent.parent, capture_output=True, text=True)
+    assert p.returncode == 0
+    assert "--model-name" in p.stdout and "--base-url" in p.stdout
+
+
+def test_issue_level_never_below_strict_match():
+    exp = [{"title": "unrelated wording", "path": "a.py",
+            "line_start": 10, "line_end": 12}]
+    strict_hit = {"title": "different words", "claim": "nothing shared",
+                  "path": "a.py", "line_start": 11, "line_end": 11}
+    assert match_expected_strict(exp, [strict_hit])[0]["matched"] is True
+    assert match_expected_issue_level(exp, [strict_hit])[0]["matched"] is True

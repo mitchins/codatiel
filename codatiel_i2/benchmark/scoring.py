@@ -131,11 +131,17 @@ def match_expected_issue_level(expected_findings: Iterable[dict],
     def pair(exp: dict, f: dict) -> float | None:
         if str(f.get("path") or "") != str(exp.get("path") or ""):
             return None
+        strict = _lines_overlap(exp, f, STRICT_LINE_TOLERANCE)
         near = _lines_overlap(exp, f, line_tolerance)
         overlap = _text_overlap(exp, f)
-        if not (overlap >= token_overlap or (near and overlap >= ISSUE_NEAR_MIN_OVERLAP)):
+        if not (strict
+                or overlap >= token_overlap
+                or (near and overlap >= ISSUE_NEAR_MIN_OVERLAP)):
             return None
-        return overlap + (0.5 if near else 0.0)
+        # Every strict historical match is necessarily an issue-level match;
+        # give strict assignments priority so issue recall cannot fall below
+        # strict recall under one-to-one assignment.
+        return overlap + (3.0 if strict else (0.5 if near else 0.0))
 
     matches = _unique_matches(expected, fs, pair)
     out: list[dict] = []

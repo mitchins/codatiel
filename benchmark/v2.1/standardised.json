@@ -1,0 +1,71 @@
+{
+  "schema": "codatiel_i2.benchmark.frozen_config.v2.1",
+  "frozen": "2027-01-02",
+  "benchmark_version": "codatiel-benchmark-v2.1",
+  "scoring_version": "issue-scoring-v2.1",
+  "tracks": ["autonomous", "focused", "verification"],
+  "standardised_config": {
+    "autonomous": {
+      "max_turns": 11,
+      "enable_final": true,
+      "tool_budget": 40,
+      "max_tokens": 8192,
+      "finalization_context_chars": 160000,
+      "inventory_strategy": "bundle-0.1"
+    },
+    "focused": {
+      "max_tokens": 8192,
+      "context_budget_chars": 120000,
+      "diff_context_lines": 25
+    },
+    "verification": {
+      "max_tokens": 8192,
+      "context_budget_chars": 120000,
+      "diff_context_lines": 25
+    }
+  },
+  "prompt_versions": {
+    "autonomous": "canonical-minimal-0.1 + explicit budget guidance",
+    "focused": "focused-review-v2.0",
+    "verification": "finding-verification-v2.0"
+  },
+  "parser_policy": {
+    "strict_json_first": true,
+    "lenient_control_chars": true,
+    "lenient_marker": "lenient_control_chars",
+    "contract": "retry json.loads(strict=False) only when strict error is a control character; structural/quote/schema/truncation errors remain invalid; transformation recorded in parse_errors/parse_transformations and reliability metrics",
+    "trailing_json_repair": "repaired_trailing_json",
+    "fence_strip": "fence_strip"
+  },
+  "scoring_policy": {
+    "strict": {"same_path": true, "line_tolerance": 5, "one_to_one": true},
+    "issue_level": {
+      "same_path": true,
+      "line_tolerance": 20,
+      "near_min_token_overlap": 0.20,
+      "semantic_only_token_overlap": 0.55,
+      "one_to_one": true
+    },
+    "expected_finding_status_required": ["finding", "silence"],
+    "finding_status_with_empty_findings": "invalid_output",
+    "silence_control_requires": "status=silence and findings=[]"
+  },
+  "adjudication_policy": {
+    "categories": ["expected", "valid_novel", "duplicate", "incorrect", "unresolved"],
+    "unmatched_default": "unresolved",
+    "never_auto_false_positive": true,
+    "adjudicated_precision_formula": "(expected + valid_novel) / (expected + valid_novel + incorrect)",
+    "versioned_record_rules": "adjudications live in versioned JSON records; rescore copies only, never original model outputs; heuristic issue-level matches may be corrected by versioned scoring/adjudication and reported separately"
+  },
+  "reliability_metrics": [
+    "parser_repaired_count",
+    "parser_repaired_cases",
+    "parser_repair_rate",
+    "invalid_output_count",
+    "infrastructure_failures"
+  ],
+  "default_model_metadata_required": [
+    "name", "model", "checkpoint", "quantization", "engine",
+    "reasoning_effort", "sampling", "seed", "base_url"
+  ]
+}

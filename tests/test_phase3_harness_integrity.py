@@ -370,3 +370,16 @@ def test_provider_performance_summary_includes_reasoning_tokens():
     assert summary["reasoning_tokens_total"] == 18
     assert summary["prefill_tps_weighted"] == 666.67
     assert summary["decode_tps_weighted"] == 80.0
+
+
+def test_lenient_parse_repair_is_identifiable_in_service_metrics(tmp_path):
+    repo = _repo(tmp_path)
+    raw = '{"status":"silence","summary":"line one\nline two","findings":[]}'
+    model = LoopBoundModel([_tool_response(), _final_response(raw)])
+    out = _run(repo, model, tmp_path, max_turns=5)
+    assert out["status"] == "complete"
+    metrics = json.loads((Path(out["run_dir"]) / "metrics.json").read_text())
+    assert metrics["parser_repaired"] is True
+    assert any("lenient_control_chars" in e for e in metrics["parse_transformations"])
+    mo = json.loads((Path(out["run_dir"]) / "model_output.json").read_text())
+    assert mo["parser_repaired"] is True

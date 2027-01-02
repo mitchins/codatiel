@@ -166,7 +166,25 @@ success). Finalization failures are `failed` / stage `finalization_error` /
   preserved. Issue-level scoring changes require separate adjudicated rescoring
   (e.g. `qwen38-adjudicated`), not silent overwrite.
 
-## 6. Commands
+## 6. Frozen v2.1 artifacts and reusable entry point
+
+- Frozen machine-readable contract: `benchmark/v2.1/standardised.json`
+  (benchmark/scoring versions, standardised configs, prompt versions, parser
+  policy, scoring tolerances, adjudication policy, reliability metric names).
+  A test (`tests/test_benchmark_v2.py`) asserts this frozen JSON matches code
+  constants and standardised config.
+- Reusable entry point: `python benchmark/run_model_benchmark.py --model-name ...
+  --model ... --base-url ... --out ...` runs focused, verification and
+  autonomous tracks sequentially and writes `combined-summary.json` and
+  per-track outputs. Corpus paths can be flags or
+  `CODATIEL_BENCHMARK_{MANIFEST,CLONES,CANDIDATES,ADJUDICATIONS}` env vars.
+- Reliability metrics explicitly expose `parser_repaired_count`,
+  `parser_repaired_cases`, `parser_repair_rate`, `invalid_output_count` and
+  `infrastructure_failures`; parser repairs are never silent.
+- Historical v2.0 outputs are reconciled separately by versioned adjudication/
+  scoring records; original files are retained and not overwritten.
+
+## 7. Commands
 
 Run from `/data/coding/codatiel-i2/repo` with
 `/data/coding/codatiel-i2/.venv/bin/python`. Model spec shown is Qwen4 on the
@@ -204,6 +222,9 @@ python -m codatiel_i2.benchmark.cli run --track verification \
   --out /data/coding/codatiel-i2/benchmark-v2/results/qwen4-standardised/verification
 
 # Repeats/variability: add --case <id> and --repeats N
+# Frontier/OpenAI-compatible Chat Completions models: add
+#   --max-tokens-field max_completion_tokens --api-key-env OPENAI_API_KEY
+#   --extra-body '{"store":false}' and use --base-url https://api.openai.com/v1
 # Rescore saved autonomous/focused results after adjudication updates:
 python -m codatiel_i2.benchmark.cli rescore \
   --results <out>/results.jsonl \

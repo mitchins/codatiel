@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 from pathlib import Path
 from typing import Any
@@ -202,6 +203,18 @@ def summarize_results(results: list[dict], *, profile: str = "standardised") -> 
                     "draft_acceptance_pct": round(100.0 * da / dt, 2) if dt else None,
                 }
         ent["run_to_run_variability"] = _run_variability(rows)
+        repaired = [str(r.get("case_id")) for r in rows if r.get("parser_repaired")]
+        ent["reliability"] = {
+            "parser_repaired_count": len(repaired),
+            "parser_repaired_cases": repaired,
+            "parser_repair_rate": round(len(repaired) / len(rows), 4) if rows else None,
+            "invalid_output_count": sum(
+                1 for r in rows if r.get("outcome_class") in ("invalid_output", "output_length_exhausted")
+                or bool(r.get("parse_errors"))),
+            "infrastructure_failures": sum(
+                1 for r in rows if r.get("outcome_class") == "infrastructure_error"
+                or r.get("error_class") == "infrastructure_error"),
+        }
         tracks[track] = ent
     return {
         "schema": "codatiel_i2.benchmark_summary.v2",
@@ -252,6 +265,12 @@ def render_scorecard(summary: dict[str, Any]) -> str:
                 lines.append(f"- Provider performance: prefill {pp.get('prefill_tps_weighted')} tok/s, "
                              f"decode {pp.get('decode_tps_weighted')} tok/s, "
                              f"draft acceptance {pp.get('draft_acceptance_pct')}%")
+            rel = ent.get("reliability") or {}
+            if rel:
+                lines.append(f"- Reliability: parser-repaired {rel.get('parser_repaired_count')} "
+                             f"(cases {rel.get('parser_repaired_cases')}), invalid/output-length "
+                             f"{rel.get('invalid_output_count')}, infrastructure failures "
+                             f"{rel.get('infrastructure_failures')}")
             for metric in ("prompt_tokens", "generated_tokens", "reasoning_tokens",
                            "wall_seconds", "tool_calls"):
                 if metric in ent:
@@ -293,6 +312,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     run.add_argument("--model", required=True)
     run.add_argument("--base-url", required=True)
     run.add_argument("--api-key", default="local")
+    run.add_argument("--api-key-env", default=None,
+                     help="read API key from this environment variable instead of --api-key")
+    run.add_argument("--max-tokens-field", choices=("max_tokens", "max_completion_tokens"),
+                     default="max_tokens",
+                     help="request field used for the output token limit")
     run.add_argument("--checkpoint")
     run.add_argument("--quantization")
     run.add_argument("--engine")
@@ -388,11 +412,17 @@ def main(argv: list[str] | None = None) -> int:
     cfg = _make_config(args, args.track)
     sampling = _load_json_arg(args.sampling)
     extra_body = _load_json_arg(args.extra_body)
+    api_key = args.api_key
+    if args.api_key_env:
+        api_key = os.environ.get(args.api_key_env)
+        if not api_key:
+            raise SystemExit(f"environment variable {args.api_key_env} is not set")
     model_spec = {
         "name": args.model_name,
         "model": args.model,
         "base_url": args.base_url,
-        "api_key": args.api_key,
+        "api_key": api_key,
+        "max_tokens_field": args.max_tokens_field,
         "checkpoint": args.checkpoint,
         "quantization": args.quantization,
         "engine": args.engine,

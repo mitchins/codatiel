@@ -1092,6 +1092,11 @@ def _run_review_impl(ws: Workspace, *, diff_repo: Path, model: Any,
             delegation_state)
     if finalization_public is not None:
         metrics["finalization"] = finalization_public
+    transformations = _parse_transformations(parse_errors)
+    if transformations:
+        metrics["parse_transformations"] = transformations
+    metrics["parser_repaired"] = any(
+        "lenient_control_chars" in t for t in transformations)
     if all_finish_reasons:
         metrics["provider_finish_reasons"] = all_finish_reasons
     perf_rows = runtime_sdk.provider_performance_snapshot(recorded_model)
@@ -1154,6 +1159,8 @@ def _run_review_impl(ws: Workspace, *, diff_repo: Path, model: Any,
                {"schema_version": "codatiel_i2.model_output.v1",
                 "final_output": getattr(result, "final_output", None),
                 "parsed": parsed, "parse_errors": parse_errors,
+                "parse_transformations": transformations,
+                "parser_repaired": any("lenient_control_chars" in t for t in transformations),
                 "outcome_class": outcome_class, "error_class": error_class})
     write_jsonl(run_dir / "observations.jsonl", observations)
     shadow = {"schema_version": "codatiel_i2.shadow_result.v1",
@@ -1325,6 +1332,17 @@ def _load_model_json_payload(text: str) -> tuple[Any, list[str]]:
             "lenient_control_chars: accepted unescaped control character(s) "
             "inside JSON string(s)"
         ]
+
+
+def _parse_transformations(parse_errors: list[str] | None) -> list[str]:
+    """Known non-substantive response transformations reported for a run."""
+    out: list[str] = []
+    for err in parse_errors or []:
+        text = str(err)
+        if any(tag in text for tag in (
+                "lenient_control_chars", "repaired_trailing_json", "fence_strip")):
+            out.append(text)
+    return out
 
 
 def _parse_model_output(final: Any) -> tuple[dict, list[str]]:
@@ -1844,6 +1862,12 @@ def _write_failed_run(runs_root: Path, ws: Workspace, changes: list[dict],
         metrics["finalization"] = finalization_public
         if finalization_public.get("parse_errors"):
             metrics["parse_errors"] = list(finalization_public["parse_errors"])
+    parse_errs = metrics.get("parse_errors") or []
+    transformations = _parse_transformations(parse_errs)
+    if transformations:
+        metrics["parse_transformations"] = transformations
+    metrics["parser_repaired"] = any(
+        "lenient_control_chars" in t for t in transformations)
     if finish_reasons:
         metrics["provider_finish_reasons"] = list(finish_reasons)
     if model_obj is not None:

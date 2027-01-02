@@ -75,6 +75,7 @@ def model_metadata(model_spec: dict[str, Any]) -> dict[str, Any]:
         "extra_body": model_spec.get("extra_body") or {},
         "seed": model_spec.get("seed"),
         "base_url": model_spec.get("base_url"),
+        "max_tokens_field": model_spec.get("max_tokens_field") or "max_tokens",
     }
 
 
@@ -115,8 +116,8 @@ def _direct_call_with_client(client: Any, model_spec: dict[str, Any],
         "model": model_spec["model"],
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
-        "max_tokens": max_tokens,
     }
+    kwargs[model_spec.get("max_tokens_field") or "max_tokens"] = max_tokens
     extra = _extra_body(model_spec)
     if extra:
         kwargs["extra_body"] = extra
@@ -295,6 +296,7 @@ def run_autonomous_case(case: dict[str, Any], model_spec: dict[str, Any],
         "forced_completion": completion_mode == "forced",
         "findings": findings or [],
         "parse_errors": parse_errors,
+        "parser_repaired": any("lenient_control_chars" in str(e) for e in parse_errors),
         "finalization": fin,
         "provider_finish_reasons": metrics.get("provider_finish_reasons") or [],
         "provider_performance": metrics.get("provider_performance"),
@@ -365,6 +367,7 @@ def run_focused_case(case: dict[str, Any], model_spec: dict[str, Any],
         "forced_completion": False,
         "findings": findings or [],
         "parse_errors": parse_errors,
+        "parser_repaired": any("lenient_control_chars" in str(e) for e in parse_errors),
         "finish_reason": call.get("finish_reason"),
         "prompt_tokens": call.get("prompt_tokens"),
         "generated_tokens": call.get("completion_tokens"),
@@ -506,6 +509,7 @@ def run_verification_case(case: dict[str, Any], model_spec: dict[str, Any],
         "completed": completed,
         "parse_errors": parse_errors,
         "parse_warnings": parsed.get("parse_warnings") or [],
+        "parser_repaired": any("lenient_control_chars" in str(e) for e in (parsed.get("parse_warnings") or [])),
         "decisions": adjudicated,
         "correct_decisions": correct,
         "total_candidates": len(adjudicated),
