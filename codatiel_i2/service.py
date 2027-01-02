@@ -167,7 +167,8 @@ def review_local(repo_root: Path | str, base: str, head: str, *, model: Any,
                  playbook_text: str | None = None,
                  inventory_strategy: str = INVENTORY_STRATEGY, enable_final: bool = False,
                  delegation: Any | None = None,
-                 delivery_id: str | None = None) -> dict[str, Any]:
+                 delivery_id: str | None = None,
+                 finalization_context_chars: int | None = None) -> dict[str, Any]:
     """Run one canonical review over a local repository revision pair."""
     ws = prepare_local_workspace(Path(repo_root), base, head,
                                  Path(work_root))
@@ -185,7 +186,8 @@ def review_local(repo_root: Path | str, base: str, head: str, *, model: Any,
                        inventory_strategy=inventory_strategy,
                        enable_final=enable_final,
                        delegation=delegation,
-                       delivery_id=delivery_id)
+                       delivery_id=delivery_id,
+                       finalization_context_chars=finalization_context_chars)
 
 
 def review_pr(repo: str, pr: int, *, model: Any, model_name: str,
@@ -203,7 +205,8 @@ def review_pr(repo: str, pr: int, *, model: Any, model_name: str,
                playbook_text: str | None = None,
                inventory_strategy: str = INVENTORY_STRATEGY, enable_final: bool = False,
                delegation: Any | None = None,
-               delivery_id: str | None = None) -> dict[str, Any]:
+               delivery_id: str | None = None,
+               finalization_context_chars: int | None = None) -> dict[str, Any]:
     """Run one canonical review over a GitHub PR (base/head from the PR).
 
     When ``expected_base``/``expected_head`` are given (frozen roster SHAs),
@@ -243,7 +246,8 @@ def review_pr(repo: str, pr: int, *, model: Any, model_name: str,
                       inventory_strategy=inventory_strategy,
                       enable_final=enable_final,
                       delegation=delegation,
-                      delivery_id=delivery_id)
+                      delivery_id=delivery_id,
+                      finalization_context_chars=finalization_context_chars)
     if out.get("status") in ("complete", "inconclusive") and out.get(
             "run_dir"):
         # IDENTITY-01: bind the review to its (repo, PR, SHAs, run ID)
@@ -334,7 +338,254 @@ def _prompt_provenance(*, instructions: str, instructions_id: str,
     }
 
 
-def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
+# Phase 3 outcome / error classification (orthogonal to legacy status strings).
+OUTCOME_COMPLETE = "complete"
+OUTCOME_INCONCLUSIVE = "inconclusive"
+OUTCOME_INVESTIGATION_BUDGET = "investigation_budget_exhausted"
+OUTCOME_OUTPUT_LENGTH = "output_length_exhausted"
+OUTCOME_INVALID_OUTPUT = "invalid_output"
+OUTCOME_INFRASTRUCTURE = "infrastructure_error"
+OUTCOME_BUDGET_CEILING = "budget_ceiling"
+OUTCOME_INCOMPLETE_NO_TOOLS = "incomplete_no_tool_use"
+
+
+def _budget_guidance(max_turns: int, tool_budget: int,
+                     max_tokens: int | None, enable_final: bool) -> str:
+    """Explicit investigation/finalization budget communicated to the model."""
+    out_limit = f" and at most {max_tokens} output tokens per request" if max_tokens else ""
+    reserved = (
+        " The harness reserves one final generation with tools disabled after "
+        "investigation if you do not finish naturally; that finalization can use "
+        "only evidence already returned by your tools."
+        if enable_final else
+        " No automatic finalization follows exhaustion: if you run out of turns "
+        "or tool calls without a final JSON object, the run is incomplete."
+    )
+    return (
+        "\n\n## Investigation budget and completion expectations (explicit)\n"
+        f"You have at most {max_turns} assistant turns and at most {tool_budget} "
+        f"tool calls during investigation{out_limit}. Each assistant message "
+        "counts as one turn; each requested tool dispatch counts against the tool "
+        "budget. Stop calling tools once the change and its relevant contracts "
+        "are understood, and return the final JSON object as the entire message. "
+        "Do not keep exploring unrelated files or repeat overlapping reads. "
+        "If no in-scope regression is supported, return status `silence` with "
+        "`findings: []`; that is a valid complete review. A claim without tool "
+        "evidence is not a finding."
+        + reserved + "\n"
+    )
+
+
+def _is_length_finish(reason: Any) -> bool:
+    return str(reason or "").strip().lower() in {
+        "length", "max_tokens", "max_output_tokens", "max_output_tokens_reached",
+    }
+
+
+def _has_length_finish(reasons: list[Any]) -> bool:
+    return any(_is_length_finish(r) for r in reasons or [])
+
+
+def _exception_error_class(exc: BaseException, finish_reasons: list[Any] | None = None) -> str:
+    name = type(exc).__name__
+    if name == "MaxTurnsExceeded":
+        return OUTCOME_INVESTIGATION_BUDGET
+    if name in ("BudgetCeilingExceeded", "PricingUnbounded", "SpendCeilingExceeded"):
+        return OUTCOME_BUDGET_CEILING
+    if _has_length_finish(finish_reasons or []):
+        return OUTCOME_OUTPUT_LENGTH
+    text = f"{name}: {exc}".lower()
+    if ("finish_reason='length'" in text or 'finish_reason="length"' in text
+            or "max_output_tokens" in text
+            or ("max_tokens" in text and any(w in text for w in (
+                "exceed", "exhaust", "limit", "reached", "truncat")))):
+        return OUTCOME_OUTPUT_LENGTH
+    return OUTCOME_INFRASTRUCTURE
+
+
+def _classify_outcome(status: str, stage: str | None = None, *,
+                      parse_errors: list[str] | None = None,
+                      finalization: dict[str, Any] | None = None,
+                      finish_reasons: list[Any] | None = None,
+                      exception_kind: str | None = None) -> tuple[str, str | None]:
+    """Return (outcome_class, error_class) from explicit run facts."""
+    fin = finalization or {}
+    if status == "complete":
+        return OUTCOME_COMPLETE, None
+    if status == "inconclusive":
+        return OUTCOME_INCONCLUSIVE, None
+    if exception_kind == OUTCOME_OUTPUT_LENGTH or _has_length_finish(finish_reasons or []):
+        return OUTCOME_OUTPUT_LENGTH, OUTCOME_OUTPUT_LENGTH
+    if fin.get("error"):
+        return OUTCOME_INFRASTRUCTURE, OUTCOME_INFRASTRUCTURE
+    if exception_kind == OUTCOME_INFRASTRUCTURE:
+        return OUTCOME_INFRASTRUCTURE, OUTCOME_INFRASTRUCTURE
+    if exception_kind == OUTCOME_INVESTIGATION_BUDGET:
+        return OUTCOME_INVESTIGATION_BUDGET, OUTCOME_INVESTIGATION_BUDGET
+    if status == "failed" or stage in ("finalization_error", "agent"):
+        return OUTCOME_INFRASTRUCTURE, OUTCOME_INFRASTRUCTURE
+    if status == "incomplete_budget_ceiling" or stage == "budget_ceiling":
+        return OUTCOME_BUDGET_CEILING, OUTCOME_BUDGET_CEILING
+    if status == "incomplete_output_length" or stage == "output_length_exhausted":
+        return OUTCOME_OUTPUT_LENGTH, OUTCOME_OUTPUT_LENGTH
+    if fin.get("attempted") and not fin.get("validation_ok"):
+        return OUTCOME_INVALID_OUTPUT, OUTCOME_INVALID_OUTPUT
+    if status in ("unresolved_unparseable", "unresolved_empty_final"):
+        return OUTCOME_INVALID_OUTPUT, OUTCOME_INVALID_OUTPUT
+    if status == "incomplete_budget_exhausted" or (stage or "").startswith("budget_exhausted"):
+        return OUTCOME_INVESTIGATION_BUDGET, OUTCOME_INVESTIGATION_BUDGET
+    if status == "incomplete_no_tool_use":
+        return OUTCOME_INCOMPLETE_NO_TOOLS, OUTCOME_INCOMPLETE_NO_TOOLS
+    return status or OUTCOME_INFRASTRUCTURE, None
+
+
+def _usage_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in ("requests", "input_tokens", "output_tokens", "total_tokens"):
+        try:
+            out[key] = max(0, int(after.get(key) or 0) - int(before.get(key) or 0))
+        except Exception:
+            out[key] = None
+    return out
+
+
+def _finalization_failure_classification(finalization: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Map a failed finalization to (status, stage, outcome_class, error_class)."""
+    if finalization.get("error_class") == OUTCOME_BUDGET_CEILING:
+        return ("incomplete_budget_ceiling", "finalization_budget_ceiling",
+                OUTCOME_BUDGET_CEILING, OUTCOME_BUDGET_CEILING)
+    return ("failed", "finalization_error",
+            OUTCOME_INFRASTRUCTURE, OUTCOME_INFRASTRUCTURE)
+
+
+def _perform_finalization(
+    *, model: Any, model_name: str, instructions: str, original_task: str,
+    evidence: list[dict], history: list[dict], model_settings: Any,
+    ledger: SpendLedger, event_loop: Any, context_chars: int | None,
+    trigger: str,
+) -> dict[str, Any]:
+    """Run one reserved tools-disabled finalization on the review's loop.
+
+    Never swallows an exception: records it as an infrastructure error in the
+    returned record so the caller can classify/report it explicitly.
+    """
+    from codatiel_i2 import runtime_sdk
+    before_finish = runtime_sdk.provider_finish_snapshot(model)
+    before_spend = _spend_record(ledger, model_name, completed=False)
+    prompt, context_meta = final_mod.build_final_prompt(
+        evidence, history=history, original_task=original_task,
+        char_budget=context_chars)
+    started = time.time()
+    record: dict[str, Any] = {
+        "attempted": True,
+        "trigger": trigger,
+        "tools_enabled": False,
+        "reserved": True,
+        "max_turns": 1,
+        "prompt": prompt,
+        "context": context_meta,
+        "validation_ok": False,
+        "validation_reason": None,
+        "parsed": None,
+        "parse_errors": [],
+        "error": None,
+        "error_class": None,
+        "status": None,
+        "finish_reason": None,
+        "finish_reasons": [],
+        "usage": {},
+        "usage_delta": {},
+        "result_items": [],
+        "elapsed_seconds": None,
+    }
+    try:
+        result = runtime_sdk.run_review(
+            instructions=instructions,
+            user_input=prompt,
+            tools=[],
+            model=model,
+            max_turns=1,
+            model_settings=model_settings,
+            usage_ledger=ledger,
+            event_loop=event_loop,
+        )
+        content = getattr(result, "final_output", "") or ""
+        record["response_text"] = content
+        raw_items = list(getattr(result, "new_items", []) or [])
+        record["_raw_result_items"] = raw_items
+        record["result_items"] = _serialize_items(result)
+        parsed, parse_errors = _parse_model_output(content)
+        record["parsed"] = parsed
+        record["parse_errors"] = parse_errors
+        record["status"] = parsed.get("status")
+        ok, why = final_mod.validate_final(parsed, context_meta["retained_ids"])
+        record["validation_ok"] = ok
+        record["validation_reason"] = why
+    except Exception as exc:
+        import traceback
+        record["error"] = f"{type(exc).__name__}: {exc}"
+        record["error_class"] = _exception_error_class(exc)
+        record["traceback"] = traceback.format_exc(limit=20)
+    record["elapsed_seconds"] = round(time.time() - started, 3)
+    after_finish = runtime_sdk.provider_finish_snapshot(model)
+    finish_reasons = runtime_sdk.provider_finish_delta(before_finish, after_finish)
+    record["finish_reasons"] = finish_reasons
+    record["finish_reason"] = finish_reasons[-1] if finish_reasons else None
+    after_spend = _spend_record(ledger, model_name, completed=False)
+    delta = _usage_delta(before_spend.get("usage", {}), after_spend.get("usage", {}))
+    record["usage_delta"] = delta
+    record["usage"] = delta
+    if record["error"] is None and _has_length_finish(finish_reasons):
+        record["error_class"] = OUTCOME_OUTPUT_LENGTH
+    if record["error"] is None and not record["validation_ok"]:
+        record["parse_errors"] = list(record["parse_errors"]) + [
+            f"finalization_invalid: {record['validation_reason'] or 'rejected'}"
+        ]
+    return record
+
+
+def _public_finalization_record(record: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not record:
+        return None
+    return {k: v for k, v in record.items()
+            if k not in ("prompt", "result_items", "traceback")
+            and not k.startswith("_")}
+
+
+def _write_finalization_artifact(run_dir: Path, record: dict[str, Any] | None) -> None:
+    if record:
+        payload = {k: v for k, v in record.items() if not k.startswith("_")}
+        write_json(Path(run_dir) / "finalization.json", payload)
+
+
+class _SyntheticResult:
+    """Minimal RunResult-like carrier after a successful forced finalization."""
+    def __init__(self, original: Any, final: dict[str, Any]):
+        self._original = original
+        self.new_items = list(getattr(original, "new_items", []) or [])
+        self.final_output = final.get("response_text") or ""
+        self.sdk_boundary_instructions_sha256 = getattr(
+            original, "sdk_boundary_instructions_sha256", None)
+        self.finalization = final
+
+
+def _run_review(ws: Workspace, **kwargs: Any) -> dict[str, Any]:
+    """Execute one review with a single coherent model event loop.
+
+    The loop also owns teardown of the adapter client before it closes, so
+    AsyncOpenAI/AsyncAnthropic cleanup tasks are not scheduled after loop
+    teardown (and warnings are not emitted by the client destructor).
+    """
+    from codatiel_i2 import runtime_sdk
+    model = kwargs.get("model")
+    with runtime_sdk.review_event_loop() as event_loop:
+        try:
+            return _run_review_impl(ws, event_loop=event_loop, **kwargs)
+        finally:
+            runtime_sdk.close_model_on_loop(model, event_loop)
+
+
+def _run_review_impl(ws: Workspace, *, diff_repo: Path, model: Any,
                model_name: str, runs_root: Path, max_turns: int,
                model_settings: Any,
                rate: dict[str, Any] | None = None,
@@ -347,7 +598,9 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
                playbook_text: str | None = None,
                inventory_strategy: str = INVENTORY_STRATEGY, enable_final: bool = False,
                delegation: Any | None = None,
-               delivery_id: str | None = None) -> dict[str, Any]:
+               delivery_id: str | None = None,
+               event_loop: Any | None = None,
+               finalization_context_chars: int | None = None) -> dict[str, Any]:
     import os
 
     from codatiel_i2 import providers as providers_mod
@@ -454,8 +707,12 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
                          f"expected {INVENTORY_STRATEGY!r}, 'triage-0.1', "
                          "'bundle-0.1' or 'bundle-cite-0.1'",
                 "service_version": SERVICE_VERSION}
+    max_tokens_setting = (getattr(model_settings, "max_tokens", None)
+                          if model_settings is not None else None)
     user_input = ("Review this change between BASE and HEAD. "
-                  f"Repository: {ws.repo}. {inventory}")
+                  f"Repository: {ws.repo}. {inventory}"
+                  + _budget_guidance(max_turns, tool_budget,
+                                     max_tokens_setting, enable_final))
     # REVIEW-DELEGATE-01: optional bounded multi-agent arm. Subagent
     # sweeps run here (blind: the lead has not run yet), then the lead
     # gains one delegation tool per subagent plus a prompt addendum.
@@ -532,6 +789,27 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
     # instructions, tools and evidence are byte-identical either way.
     # Other backends are untouched (Haiku uses explicit Anthropic
     # breakpoints; the custom adapters ignore extra_args).
+    def _write_failed(**overrides: Any) -> dict[str, Any]:
+        kw: dict[str, Any] = dict(
+            runs_root=runs_root, ws=ws, changes=changes,
+            classification=classification, model_name=model_name,
+            max_turns=max_turns, rate=rate or {}, rate_status=rate_status,
+            ceiling=ceiling, ledger=ledger, ctx=ctx,
+            model_obj=recorded_model, variant=variant,
+            instructions=instructions, instructions_id=instructions_id,
+            inventory=inventory, user_input=user_input,
+            playbook_name=playbook_name, playbook_text=playbook_text,
+            inventory_strategy_name=inventory_strategy_name,
+            pr_number=pr_number,
+            delegation_summary=_delegation_summary(),
+            delivery_id=delivery_id,
+        )
+        kw.update(overrides)
+        return _write_failed_run(**kw)
+
+    initial_finish_snapshot = runtime_sdk.provider_finish_snapshot(recorded_model)
+    finalization_meta: dict[str, Any] | None = None
+    budget_finalized = False
     prompt_cache_key = None
     if str(model_name or "").startswith("luna:"):
         prompt_cache_key = runtime_sdk.prompt_cache_key_for(
@@ -541,17 +819,25 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
             model_settings, prompt_cache_key)
     try:
         if delegation_state is not None:
-            # Single event loop for sweeps + lead + follow-ups: the SDK
-            # shares one HTTP pool per loop, so splitting across loops
-            # strands connections on dead loops ("Event loop is closed").
-            import asyncio as _asyncio
-            result, delegation_state = _asyncio.run(
-                delegate_mod.arun_delegated(
-                    instructions=instructions, user_input=user_input,
-                    tools=tools, model=recorded_model, max_turns=max_turns,
-                    model_settings=model_settings, usage_ledger=ledger,
-                    model_name=model_name, state=delegation_state,
-                    instructions_label=delegation_label))
+            # One coherent event loop owns SDK pools, delegated sweeps, the
+            # lead and finalization for this review.
+            if event_loop is not None:
+                result, delegation_state = event_loop.run_until_complete(
+                    delegate_mod.arun_delegated(
+                        instructions=instructions, user_input=user_input,
+                        tools=tools, model=recorded_model, max_turns=max_turns,
+                        model_settings=model_settings, usage_ledger=ledger,
+                        model_name=model_name, state=delegation_state,
+                        instructions_label=delegation_label))
+            else:
+                import asyncio as _asyncio
+                result, delegation_state = _asyncio.run(
+                    delegate_mod.arun_delegated(
+                        instructions=instructions, user_input=user_input,
+                        tools=tools, model=recorded_model, max_turns=max_turns,
+                        model_settings=model_settings, usage_ledger=ledger,
+                        model_name=model_name, state=delegation_state,
+                        instructions_label=delegation_label))
             instructions = delegation_state["instructions_final"]
             instructions_id = instructions_version = delegation_state[
                 "instructions_id_final"]
@@ -561,143 +847,139 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
                 instructions=instructions,
                 user_input=user_input,
                 tools=tools, model=recorded_model, max_turns=max_turns,
-                model_settings=model_settings, usage_ledger=ledger)
+                model_settings=model_settings, usage_ledger=ledger,
+                event_loop=event_loop)
         boundary_sha256 = getattr(
             result, "sdk_boundary_instructions_sha256", None)
     except Exception as exc:
-        # Turn-budget exhaustion is a controlled incomplete state, not a
-        # failure. Preserve incremental trace (tool calls, evidence, etc.)
-        # instead of replacing it with an abbreviated record.
+        # Turn-budget exhaustion is a controlled investigation outcome; when
+        # finalization is enabled it gets one reserved tools-disabled call on
+        # the same event loop, with actual evidence and explicit error
+        # accounting (never silently swallowed).
         is_budget_exhausted = type(exc).__name__ == "MaxTurnsExceeded"
+        finish_now = runtime_sdk.provider_finish_delta(
+            initial_finish_snapshot,
+            runtime_sdk.provider_finish_snapshot(recorded_model))
         if is_budget_exhausted:
-            if enable_final:
+            partial_result = getattr(exc, "run_data", None)
+            if enable_final and ctx.tool_log:
+                ev: list[dict] = []
                 try:
-                    _pr = getattr(exc, "run_data", None)
-                    avail_ev = []
-                    try:
-                        avail_ev = _harvest_tool_evidence(_pr) if _pr is not None else []
-                    except Exception:
-                        avail_ev = []
-                    try:
-                        if 'bundle_evidence' in locals() and bundle_evidence:
-                            avail_ev = avail_ev + list(bundle_evidence)
-                    except Exception:
-                        pass
-                    avail = []
-                    seen=set()
-                    for e in avail_ev:
-                        eid=e.get("evidence_id")
-                        if eid and eid not in seen:
-                            seen.add(eid)
-                            avail.append(eid)
-                    final_user = final_mod.final_prompt(avail)
-                    from codatiel_i2 import runtime_sdk as _rs2
-                    final_res = _rs2.run_review(
-                        instructions=instructions,
-                        user_input=final_user,
-                        tools=[], model=recorded_model, max_turns=1,
-                        model_settings=model_settings, usage_ledger=ledger)
-                    f_parsed, f_errors = _parse_model_output(final_res.final_output)
-                    ok, _ = final_mod.validate_final(f_parsed, avail)
-                    if ok:
-                        f_status = f_parsed.get("status")
-                        final_status = "inconclusive" if f_status == "inconclusive" else "complete"
-                        class _Synth:
-                            def __init__(self, orig, f_parsed):
-                                self.orig = orig
-                                self.f_parsed = f_parsed
-                                self.new_items = getattr(orig, "new_items", []) if orig else []
-                                self.final_output = __import__('json').dumps(f_parsed)
-                        synth = _Synth(_pr, f_parsed)
-                        return _write_failed_run(
-                            runs_root, ws, changes, classification, model_name, max_turns,
-                            rate or {}, rate_status, ceiling, ledger, stage="budget_exhausted_final",
-                            error=f"turn budget exhausted after {max_turns} turns; final disposition: {f_status}",
-                            status=final_status,
-                            ctx=ctx, partial_result=synth, model_obj=recorded_model,
-                            variant=variant, instructions=instructions,
-                            instructions_id=instructions_id, inventory=inventory,
-                            user_input=user_input, playbook_name=playbook_name,
-                            playbook_text=playbook_text,
-                            inventory_strategy_name=inventory_strategy_name,
-                            pr_number=pr_number,
-                            delegation_summary=_delegation_summary(),
-                            delivery_id=delivery_id)
+                    ev = _harvest_tool_evidence(partial_result) if partial_result is not None else []
                 except Exception:
-                    pass
+                    ev = []
+                ev = ev + list(bundle_evidence)
+                history = [{"tool": e["tool"], "args": e["args"],
+                            "summary": e["summary"]} for e in ctx.tool_log]
+                finalization_meta = _perform_finalization(
+                    model=recorded_model, model_name=model_name,
+                    instructions=instructions, original_task=user_input,
+                    evidence=ev, history=history,
+                    model_settings=model_settings, ledger=ledger,
+                    event_loop=event_loop,
+                    context_chars=finalization_context_chars,
+                    trigger="max_turns")
+                finish_now = finish_now + list(finalization_meta.get("finish_reasons") or [])
+                if finalization_meta.get("error"):
+                    f_status, f_stage, f_outcome, f_err = (
+                        _finalization_failure_classification(finalization_meta))
+                    return _write_failed(
+                        stage=f_stage,
+                        error=(f"turn budget exhausted after {max_turns} turns; "
+                               f"finalization failure ({f_outcome}): "
+                               f"{finalization_meta['error']}"),
+                        status=f_status, partial_result=partial_result,
+                        finalization=finalization_meta,
+                        outcome_class=f_outcome,
+                        error_class=f_err,
+                        finish_reasons=finish_now)
+                if finalization_meta.get("validation_ok"):
+                    synth = _SyntheticResult(partial_result, finalization_meta)
+                    raw_fin_items = finalization_meta.get("_raw_result_items") or []
+                    if raw_fin_items:
+                        synth.new_items = list(synth.new_items) + list(raw_fin_items)
+                    parsed_fin = finalization_meta.get("parsed") or {}
+                    synth._forced_final_status = parsed_fin.get("status")
+                    result = synth
+                    budget_finalized = True
+                    boundary_sha256 = getattr(partial_result, "sdk_boundary_instructions_sha256", None)
+                else:
+                    output_len = _has_length_finish(finalization_meta.get("finish_reasons") or [])
+                    if output_len:
+                        return _write_failed(
+                            stage="finalization_output_length",
+                            error=(f"turn budget exhausted after {max_turns} turns; "
+                                   "finalization output length exhausted"),
+                            status="incomplete_output_length",
+                            partial_result=partial_result,
+                            finalization=finalization_meta,
+                            outcome_class=OUTCOME_OUTPUT_LENGTH,
+                            error_class=OUTCOME_OUTPUT_LENGTH,
+                            finish_reasons=finish_now)
+                    return _write_failed(
+                        stage="finalization_invalid",
+                        error=(f"turn budget exhausted after {max_turns} turns; "
+                               "finalization produced invalid output: "
+                               + "; ".join(finalization_meta.get("parse_errors") or [])[:400]),
+                        status="unresolved_unparseable",
+                        partial_result=partial_result,
+                        finalization=finalization_meta,
+                        outcome_class=OUTCOME_INVALID_OUTPUT,
+                        error_class=OUTCOME_INVALID_OUTPUT,
+                        finish_reasons=finish_now)
+            else:
+                return _write_failed(
+                    stage="budget_exhausted",
+                    error=f"turn budget exhausted after {max_turns} turns; "
+                          "investigation incomplete, not a review",
+                    status="incomplete_budget_exhausted",
+                    partial_result=partial_result,
+                    outcome_class=OUTCOME_INVESTIGATION_BUDGET,
+                    error_class=OUTCOME_INVESTIGATION_BUDGET,
+                    finish_reasons=finish_now)
+        if not budget_finalized:
+            # R1.1 pricing halts are controlled incomplete states with the same
+            # partial-trace preservation. PricingUnbounded: the ledger holds a
+            # PRICING_PARTIAL request whose true cost is unbounded above, so no
+            # further model call was sent. BudgetCeilingExceeded: the next
+            # request's conservatively estimated cost exceeded the remaining
+            # budget, so it was never sent. Never silence, never complete.
+            is_pricing_unbounded = type(exc).__name__ == "PricingUnbounded"
+            if is_pricing_unbounded:
+                partial_result = getattr(exc, "run_data", None)
+                return _write_failed(
+                    stage="pricing_unbounded",
+                    error=f"{type(exc).__name__}: {exc}",
+                    status="incomplete_pricing_unbounded",
+                    partial_result=partial_result, finish_reasons=finish_now)
+            is_budget_ceiling = type(exc).__name__ == "BudgetCeilingExceeded"
+            if is_budget_ceiling:
+                partial_result = getattr(exc, "run_data", None)
+                return _write_failed(
+                    stage="budget_ceiling",
+                    error=f"{type(exc).__name__}: {exc}",
+                    status="incomplete_budget_ceiling",
+                    partial_result=partial_result,
+                    outcome_class=OUTCOME_BUDGET_CEILING,
+                    error_class=OUTCOME_BUDGET_CEILING,
+                    finish_reasons=finish_now)
             partial_result = getattr(exc, "run_data", None)
-            return _write_failed_run(
-                runs_root, ws, changes, classification, model_name, max_turns,
-                rate or {}, rate_status, ceiling, ledger, stage="budget_exhausted",
-                error=f"turn budget exhausted after {max_turns} turns; "
-                      "investigation incomplete, not a review",
-                status="incomplete_budget_exhausted",
-                ctx=ctx, partial_result=partial_result, model_obj=recorded_model,
-                variant=variant, instructions=instructions,
-                instructions_id=instructions_id, inventory=inventory,
-                user_input=user_input, playbook_name=playbook_name,
-                playbook_text=playbook_text,
-                inventory_strategy_name=inventory_strategy_name,
-                pr_number=pr_number,
-                delegation_summary=_delegation_summary(),
-                delivery_id=delivery_id)
-        # R1.1 pricing halts are controlled incomplete states with the same
-        # partial-trace preservation. PricingUnbounded: the ledger holds a
-        # PRICING_PARTIAL request whose true cost is unbounded above, so no
-        # further model call was sent. BudgetCeilingExceeded: the next
-        # request's conservatively estimated cost exceeded the remaining
-        # budget, so it was never sent. Never silence, never complete.
-        # Neither triggers a Haiku follow-up: a follow-up run cannot cure a
-        # pricing-blind ledger (and would halt the same way).
-        is_pricing_unbounded = type(exc).__name__ == "PricingUnbounded"
-        if is_pricing_unbounded:
-            partial_result = getattr(exc, "run_data", None)
-            return _write_failed_run(
-                runs_root, ws, changes, classification, model_name, max_turns,
-                rate or {}, rate_status, ceiling, ledger, stage="pricing_unbounded",
-                error=f"{type(exc).__name__}: {exc}",
-                status="incomplete_pricing_unbounded",
-                ctx=ctx, partial_result=partial_result, model_obj=recorded_model,
-                variant=variant, instructions=instructions,
-                instructions_id=instructions_id, inventory=inventory,
-                user_input=user_input, playbook_name=playbook_name,
-                playbook_text=playbook_text,
-                inventory_strategy_name=inventory_strategy_name,
-                pr_number=pr_number,
-                delegation_summary=_delegation_summary(),
-                delivery_id=delivery_id)
-        is_budget_ceiling = type(exc).__name__ == "BudgetCeilingExceeded"
-        if is_budget_ceiling:
-            partial_result = getattr(exc, "run_data", None)
-            return _write_failed_run(
-                runs_root, ws, changes, classification, model_name, max_turns,
-                rate or {}, rate_status, ceiling, ledger, stage="budget_ceiling",
-                error=f"{type(exc).__name__}: {exc}",
-                status="incomplete_budget_ceiling",
-                ctx=ctx, partial_result=partial_result, model_obj=recorded_model,
-                variant=variant, instructions=instructions,
-                instructions_id=instructions_id, inventory=inventory,
-                user_input=user_input, playbook_name=playbook_name,
-                playbook_text=playbook_text,
-                inventory_strategy_name=inventory_strategy_name,
-                pr_number=pr_number,
-                delegation_summary=_delegation_summary(),
-                delivery_id=delivery_id)
-        # For other agent failures, try to preserve partial trace if available
-        partial_result = getattr(exc, "run_data", None)
-        return _write_failed_run(
-            runs_root, ws, changes, classification, model_name, max_turns,
-            rate or {}, rate_status, ceiling, ledger, stage="agent",
-            error=f"{type(exc).__name__}: {exc}",
-            ctx=ctx, partial_result=partial_result, model_obj=recorded_model,
-            variant=variant, instructions=instructions,
-            instructions_id=instructions_id, inventory=inventory,
-            user_input=user_input, playbook_name=playbook_name,
-            playbook_text=playbook_text,
-            inventory_strategy_name=inventory_strategy_name,
-            pr_number=pr_number,
-            delegation_summary=_delegation_summary(),
-            delivery_id=delivery_id)
+            errkind = _exception_error_class(exc, finish_now)
+            if errkind == OUTCOME_OUTPUT_LENGTH:
+                return _write_failed(
+                    stage="output_length_exhausted",
+                    error=f"{type(exc).__name__}: {exc}",
+                    status="incomplete_output_length",
+                    partial_result=partial_result,
+                    outcome_class=OUTCOME_OUTPUT_LENGTH,
+                    error_class=OUTCOME_OUTPUT_LENGTH,
+                    finish_reasons=finish_now)
+            return _write_failed(
+                stage="agent", error=f"{type(exc).__name__}: {exc}",
+                status="failed", partial_result=partial_result,
+                outcome_class=OUTCOME_INFRASTRUCTURE,
+                error_class=OUTCOME_INFRASTRUCTURE,
+                finish_reasons=finish_now)
 
     tool_evidence = _harvest_tool_evidence(result)
     # CONTEXT-01 arm C: the bundle's citable line evidence was returned
@@ -708,18 +990,8 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
     if bundle_evidence:
         tool_evidence = tool_evidence + list(bundle_evidence)
     tool_outputs = _harvest_tool_outputs(result)
-    spend = _spend_record(ledger, model_name)
     changed_paths = {c.get("path", "") for c in changes}
-    parsed, parse_errors = _parse_model_output(result.final_output)
-    model_findings, model_rows = _dispose_model_findings(
-        parsed, ctx, tool_evidence, changed_paths)
-    detector_rows, observations = _dispose_detector_findings(
-        det_findings, det_evidence, det_verifications, det_facts, det_proofs,
-        det_candidates, base_dir, head_dir, changed_paths, base_sha, head_sha)
-
-    findings = detector_rows + model_rows
-    evidence = det_evidence + tool_evidence
-    verifications = det_verifications
+    parsed, parse_errors = _parse_model_output(getattr(result, "final_output", ""))
     tool_calls = [{"tool": e["tool"], "args": e["args"],
                    "summary": e["summary"]} for e in ctx.tool_log]
     zero_tools = not tool_calls
@@ -731,16 +1003,8 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
     has_repaired = any("repaired_trailing_json" in e for e in parse_errors)
     is_unresolved_final = parsed.get("status") not in ("finding", "silence")
     if has_empty_final:
-        # Empty final is always unresolved, regardless of tool count
-        # (zero-tools case is already incomplete_no_tool_use, but empty with
-        # tools should not be complete)
-        if not zero_tools:
-            status = "unresolved_empty_final"
-        else:
-            status = "incomplete_no_tool_use"
+        status = "incomplete_no_tool_use" if zero_tools else "unresolved_empty_final"
     elif is_unresolved_final:
-        # Invalid status, array, or missing findings: always unresolved,
-        # even if repaired (repaired invalid JSON is still invalid)
         status = "unresolved_unparseable"
     elif has_unparseable and not has_repaired:
         status = "unresolved_unparseable"
@@ -748,63 +1012,94 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
         status = "incomplete_no_tool_use"
     else:
         status = "complete"
-    if enable_final:
-        # Only finalize if the investigation did not already produce a clean disposition
-        at_risk = status in ("incomplete_no_tool_use", "unresolved_empty_final", "unresolved_unparseable", "incomplete_budget_exhausted")
+    forced_final_status = getattr(result, "_forced_final_status", None)
+    if forced_final_status == "inconclusive":
+        status = "inconclusive"
+    main_finish_reasons = runtime_sdk.provider_finish_delta(
+        initial_finish_snapshot,
+        runtime_sdk.provider_finish_snapshot(recorded_model))
+    if _has_length_finish(main_finish_reasons) and status != "complete":
+        status = "incomplete_output_length"
+    final_tag_success = "finalized_under_budget" if budget_finalized else None
+    if enable_final and not budget_finalized:
+        # Only finalize if the investigation did not already produce a clean disposition.
+        at_risk = (not zero_tools) and status in (
+            "unresolved_empty_final", "unresolved_unparseable",
+            "incomplete_budget_exhausted", "incomplete_output_length")
         if at_risk:
-            try:
-                avail_ev2 = tool_evidence
-                avail2 = []
-                seen2=set()
-                for e in avail_ev2:
-                    eid=e.get("evidence_id")
-                    if eid and eid not in seen2:
-                        seen2.add(eid)
-                        avail2.append(eid)
-                final_user2 = final_mod.final_prompt(avail2)
-                from codatiel_i2 import runtime_sdk as _rs3
-                final_res2 = _rs3.run_review(
-                    instructions=instructions,
-                    user_input=final_user2,
-                    tools=[], model=recorded_model, max_turns=1,
-                    model_settings=model_settings, usage_ledger=ledger)
-                f2_parsed, f2_errors = _parse_model_output(final_res2.final_output)
-                ok2, _ = final_mod.validate_final(f2_parsed, avail2)
-                if ok2:
-                    f2_status = f2_parsed.get("status")
-                    if f2_status == "inconclusive":
-                        status = "inconclusive"
-                    elif f2_status in ("finding", "silence"):
-                        status = "complete"
-                    parsed, parse_errors = f2_parsed, f2_errors
-                    model_findings, model_rows = _dispose_model_findings(
-                        parsed, ctx, tool_evidence, changed_paths)
-                    detector_rows, observations = _dispose_detector_findings(
-                        det_findings, det_evidence, det_verifications, det_facts, det_proofs,
-                        det_candidates, base_dir, head_dir, changed_paths, base_sha, head_sha)
-                    findings = detector_rows + model_rows
-                    evidence = det_evidence + tool_evidence
-                    final_tag_success = "finalized_under_budget"
-                else:
-                    final_tag_success = None
-            except Exception:
+            history = [{"tool": e["tool"], "args": e["args"],
+                        "summary": e["summary"]} for e in ctx.tool_log]
+            finalization_meta = _perform_finalization(
+                model=recorded_model, model_name=model_name,
+                instructions=instructions, original_task=user_input,
+                evidence=tool_evidence, history=history,
+                model_settings=model_settings, ledger=ledger,
+                event_loop=event_loop,
+                context_chars=finalization_context_chars,
+                trigger=f"status:{status}")
+            if finalization_meta.get("error"):
+                all_finish = runtime_sdk.provider_finish_delta(
+                    initial_finish_snapshot,
+                    runtime_sdk.provider_finish_snapshot(recorded_model))
+                f_status, f_stage, f_outcome, f_err = (
+                    _finalization_failure_classification(finalization_meta))
+                return _write_failed(
+                    stage=f_stage,
+                    error=(f"finalization failure ({f_outcome}): "
+                           + finalization_meta["error"]),
+                    status=f_status, partial_result=result,
+                    finalization=finalization_meta,
+                    outcome_class=f_outcome,
+                    error_class=f_err,
+                    finish_reasons=all_finish)
+            if finalization_meta.get("validation_ok"):
+                parsed = finalization_meta.get("parsed") or parsed
+                parse_errors = list(finalization_meta.get("parse_errors") or [])
+                f2_status = parsed.get("status")
+                status = "inconclusive" if f2_status == "inconclusive" else "complete"
+                final_tag_success = "finalized_under_budget"
+            else:
                 final_tag_success = None
-        else:
-            final_tag_success = None
-    else:
-        final_tag_success = None
+                parse_errors = list(finalization_meta.get("parse_errors") or [])
+                if _has_length_finish(finalization_meta.get("finish_reasons") or []):
+                    status = "incomplete_output_length"
+                else:
+                    status = "unresolved_unparseable"
+                # A rejected finalization is not a model finding; keep raw
+                # response in finalization.json, but never emit its findings.
+                parsed = {"status": "unresolved", "findings": [],
+                          "summary": "finalization rejected: "
+                                     + str(finalization_meta.get("validation_reason") or "invalid")}
+    model_findings, model_rows = _dispose_model_findings(
+        parsed, ctx, tool_evidence, changed_paths)
+    detector_rows, observations = _dispose_detector_findings(
+        det_findings, det_evidence, det_verifications, det_facts, det_proofs,
+        det_candidates, base_dir, head_dir, changed_paths, base_sha, head_sha)
+    findings = detector_rows + model_rows
+    evidence = det_evidence + tool_evidence
+    verifications = det_verifications
+    spend = _spend_record(ledger, model_name)
+    all_finish_reasons = runtime_sdk.provider_finish_delta(
+        initial_finish_snapshot,
+        runtime_sdk.provider_finish_snapshot(recorded_model))
+    outcome_class, error_class = _classify_outcome(
+        status, parse_errors=parse_errors, finalization=finalization_meta,
+        finish_reasons=all_finish_reasons)
     provenance = _prompt_provenance(
         instructions=instructions, instructions_id=instructions_id,
         user_input=user_input, inventory=inventory,
         inventory_strategy=inventory_strategy_name,
         playbook_name=playbook_name, playbook_text=playbook_text,
         boundary_sha256=boundary_sha256)
+    finalization_public = _public_finalization_record(finalization_meta)
     metrics = {"service_version": SERVICE_VERSION,
                "instructions_version": instructions_version,
                "instructions_id": instructions_id,
                  "model": model_name, "max_turns": max_turns,
                  "tool_calls": len(tool_calls),
                  "status": status,
+                 "outcome_class": outcome_class,
+                 "error_class": error_class,
                  "parse_errors": parse_errors,
                  "spend": spend,
                  "wall_seconds": round(time.time() - started, 2),
@@ -814,14 +1109,22 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
     if delegation_state is not None:
         metrics["delegation"] = delegate_mod.delegation_summary(
             delegation_state)
-    _ft = None
-    if 'final_tag' in locals() and locals().get('final_tag'):
-        _ft = locals().get('final_tag')
-    elif 'final_tag_success' in locals() and locals().get('final_tag_success'):
-        _ft = locals().get('final_tag_success')
-    if _ft:
-        metrics["final_tag"] = _ft
-        metrics["finalized_under_budget"] = (_ft == "finalized_under_budget")
+    if finalization_public is not None:
+        metrics["finalization"] = finalization_public
+    transformations = _parse_transformations(parse_errors)
+    if transformations:
+        metrics["parse_transformations"] = transformations
+    metrics["parser_repaired"] = any(
+        "lenient_control_chars" in t for t in transformations)
+    if all_finish_reasons:
+        metrics["provider_finish_reasons"] = all_finish_reasons
+    perf_rows = runtime_sdk.provider_performance_snapshot(recorded_model)
+    perf_summary = runtime_sdk.summarize_provider_performance(perf_rows)
+    if perf_summary.get("requests_with_performance"):
+        metrics["provider_performance"] = perf_summary
+    if final_tag_success:
+        metrics["final_tag"] = final_tag_success
+        metrics["finalized_under_budget"] = (final_tag_success == "finalized_under_budget")
     config = {"service": SERVICE_VERSION, "model": model_name,
               "max_turns": max_turns,
               "instructions": instructions_version,
@@ -854,6 +1157,10 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
                       "prompt_cache_key": prompt_cache_key,
                       "scripted": bool(getattr(model, "is_scripted", False)),
                       "usage": spend.get("usage", {}),
+                      "outcome_class": outcome_class,
+                      "error_class": error_class,
+                      "finalization": finalization_public,
+                      "provider_finish_reasons": all_finish_reasons,
                       "thinking_blocks_seen": int(getattr(
                           model, "thinking_blocks_seen", 0) or 0),
                       "provider_termination_by_response": termination_by_response,
@@ -863,13 +1170,23 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
                       "counted, never claimed"}])
     _finalize_spend_ledger(ledger, run_dir)
     write_json(run_dir / "prompt_provenance.json", provenance)
+    _write_finalization_artifact(run_dir, finalization_meta)
     write_json(run_dir / "transcript.json",
                {"schema_version": "codatiel_i2.transcript.v1",
                 "items": _serialize_items(result)})
+    write_json(run_dir / "model_output.json",
+               {"schema_version": "codatiel_i2.model_output.v1",
+                "final_output": getattr(result, "final_output", None),
+                "parsed": parsed, "parse_errors": parse_errors,
+                "parse_transformations": transformations,
+                "parser_repaired": any("lenient_control_chars" in t for t in transformations),
+                "outcome_class": outcome_class, "error_class": error_class})
     write_jsonl(run_dir / "observations.jsonl", observations)
     shadow = {"schema_version": "codatiel_i2.shadow_result.v1",
               "mode": "shadow", "post_to_github": False,
               "status": status,
+              "outcome_class": outcome_class,
+              "error_class": error_class,
               "advisory": [f for f in findings
                            if f.get("disposition") == "advisory_grounded"],
               "unresolved": [f for f in findings
@@ -894,11 +1211,18 @@ def _run_review(ws: Workspace, *, diff_repo: Path, model: Any,
     write_jsonl(run_dir / "tool_outputs.jsonl", tool_outputs)
     if bundle_evidence:
         write_jsonl(run_dir / "bundle_evidence.jsonl", bundle_evidence)
-    return {"status": status, "run_dir": str(run_dir), "run_id": run_id,
-            "repo": ws.repo, "base_sha": base_sha, "head_sha": head_sha,
-            "tool_calls": len(tool_calls), "findings": len(findings),
-            "shadow": shadow["counts"],
-            "service_version": SERVICE_VERSION}
+    out = {"status": status, "run_dir": str(run_dir), "run_id": run_id,
+           "repo": ws.repo, "base_sha": base_sha, "head_sha": head_sha,
+           "tool_calls": len(tool_calls), "findings": len(findings),
+           "outcome_class": outcome_class, "error_class": error_class,
+           "shadow": shadow["counts"],
+           "service_version": SERVICE_VERSION}
+    if final_tag_success:
+        out["final_tag"] = final_tag_success
+        out["finalized_under_budget"] = (final_tag_success == "finalized_under_budget")
+    if finalization_public is not None:
+        out["finalization"] = finalization_public
+    return out
 
 
 def _render_inventory(changes: list[dict], classification: dict,
@@ -1006,6 +1330,40 @@ def _extract_trailing_json(text: str) -> tuple[dict | None, str | None]:
     return None, None
 
 
+def _load_model_json_payload(text: str) -> tuple[Any, list[str]]:
+    """Parse model JSON; permit only unescaped control chars as a disclosed leniency.
+
+    Standard JSON remains the first and preferred path.  If the sole error is a
+    control character inside a string (a common non-substantive LLM escaping
+    defect), retry with ``strict=False`` and record an explicit transformation.
+    Structural/schema/quote/truncation errors are never repaired here.
+    """
+    try:
+        return json.loads(text), []
+    except ValueError as exc:
+        if "control character" not in str(exc).lower():
+            raise
+        try:
+            parsed = json.loads(text, strict=False)
+        except ValueError:
+            raise exc
+        return parsed, [
+            "lenient_control_chars: accepted unescaped control character(s) "
+            "inside JSON string(s)"
+        ]
+
+
+def _parse_transformations(parse_errors: list[str] | None) -> list[str]:
+    """Known non-substantive response transformations reported for a run."""
+    out: list[str] = []
+    for err in parse_errors or []:
+        text = str(err)
+        if any(tag in text for tag in (
+                "lenient_control_chars", "repaired_trailing_json", "fence_strip")):
+            out.append(text)
+    return out
+
+
 def _parse_model_output(final: Any) -> tuple[dict, list[str]]:
     errors: list[str] = []
     transformation: str | None = None
@@ -1019,7 +1377,8 @@ def _parse_model_output(final: Any) -> tuple[dict, list[str]]:
         text = text.strip()
         transformation = "fence_strip"
     try:
-        parsed = json.loads(text)
+        parsed, json_transform_errors = _load_model_json_payload(text)
+        errors.extend(json_transform_errors)
         if transformation:
             errors.append(f"fence_strip: removed ``` fences (raw length {len(raw_text)}, stripped length {len(text)})")
     except ValueError as exc:
@@ -1040,6 +1399,17 @@ def _parse_model_output(final: Any) -> tuple[dict, list[str]]:
         parsed["status"] = "unresolved"
     if not isinstance(parsed.get("findings", []), list):
         errors.append("findings not a list; dropped")
+        parsed["findings"] = []
+    if parsed.get("findings") and any(not isinstance(f, dict) for f in parsed["findings"]):
+        errors.append("findings must be objects; invalid structured final")
+        parsed["findings"] = []
+        parsed["status"] = "unresolved"
+    if parsed.get("status") == "finding" and not parsed.get("findings"):
+        errors.append("finding status with empty findings; invalid structured final")
+        parsed["status"] = "unresolved"
+    if parsed.get("status") == "silence" and parsed.get("findings"):
+        errors.append("silence status with non-empty findings; invalid structured final")
+        parsed["status"] = "unresolved"
         parsed["findings"] = []
     return parsed, errors
 
@@ -1433,7 +1803,11 @@ def _write_failed_run(runs_root: Path, ws: Workspace, changes: list[dict],
                inventory_strategy_name: str | None = None,
                pr_number: int | None = None,
                delivery_id: str | None = None,
-               delegation_summary: dict[str, Any] | None = None) -> dict[str, Any]:
+               delegation_summary: dict[str, Any] | None = None,
+               outcome_class: str | None = None,
+               error_class: str | None = None,
+               finalization: dict[str, Any] | None = None,
+               finish_reasons: list[Any] | None = None) -> dict[str, Any]:
     """Minimal immutable record for runs that die before disposition.
 
     When a partial trace is available (e.g., MaxTurnsExceeded with tool calls
@@ -1494,13 +1868,46 @@ def _write_failed_run(runs_root: Path, ws: Workspace, changes: list[dict],
             # The ledger's evidence is in tool_outputs, which we already tried
             pass
 
+    finalization_public = _public_finalization_record(finalization)
+    resolved_outcome, resolved_error = _classify_outcome(
+        status, stage, finalization=finalization,
+        finish_reasons=finish_reasons)
+    if outcome_class is not None:
+        resolved_outcome = outcome_class
+    if error_class is not None:
+        resolved_error = error_class
+    spend_record = _spend_record(active, model_name, completed=False)
     metrics = {"service_version": SERVICE_VERSION,
                "instructions_version": instr_version,
                 "model": model_name, "status": status, "stage": stage,
                 "error": error,
-                  "spend": _spend_record(active, model_name, completed=False),
+                "outcome_class": resolved_outcome,
+                "error_class": resolved_error,
+                  "spend": spend_record,
                "variant": variant}
-    if stage == "budget_exhausted_final":
+    if finalization_public is not None:
+        metrics["finalization"] = finalization_public
+        if finalization_public.get("parse_errors"):
+            metrics["parse_errors"] = list(finalization_public["parse_errors"])
+    parse_errs = metrics.get("parse_errors") or []
+    transformations = _parse_transformations(parse_errs)
+    if transformations:
+        metrics["parse_transformations"] = transformations
+    metrics["parser_repaired"] = any(
+        "lenient_control_chars" in t for t in transformations)
+    if finish_reasons:
+        metrics["provider_finish_reasons"] = list(finish_reasons)
+    if model_obj is not None:
+        perf_rows = getattr(model_obj, "_model", model_obj)
+        try:
+            from codatiel_i2 import runtime_sdk as _rs_perf
+            perf_summary = _rs_perf.summarize_provider_performance(
+                _rs_perf.provider_performance_snapshot(model_obj))
+            if perf_summary.get("requests_with_performance"):
+                metrics["provider_performance"] = perf_summary
+        except Exception:
+            pass
+    if stage == "budget_exhausted_final" or (finalization_public or {}).get("validation_ok"):
         metrics["final_tag"] = "finalized_under_budget"
         metrics["finalized_under_budget"] = True
     # Preserve investigation progress: tool calls and evidence count
@@ -1524,14 +1931,33 @@ def _write_failed_run(runs_root: Path, ws: Workspace, changes: list[dict],
                 "delivery_id": delivery_id,
                 "created_at": time_mod.utc_now_iso(),
                 "workspace": ws.to_dict(), "status": status,
-                "stage": stage, "error": error})
+                "stage": stage, "error": error,
+                "outcome_class": resolved_outcome,
+                "error_class": resolved_error})
     write_json(run_dir / "prompt_provenance.json", provenance)
+    _write_finalization_artifact(run_dir, finalization)
+    if finalization is not None:
+        mo_parsed = finalization.get("parsed")
+        if not finalization.get("validation_ok"):
+            mo_parsed = {"status": "unresolved", "findings": []}
+        write_json(run_dir / "model_output.json",
+                   {"schema_version": "codatiel_i2.model_output.v1",
+                    "final_output": finalization.get("response_text"),
+                    "parsed": mo_parsed,
+                    "parse_errors": finalization.get("parse_errors") or [],
+                    "outcome_class": resolved_outcome,
+                    "error_class": resolved_error,
+                    "source": "finalization"})
     write_json(run_dir / "metrics.json", metrics)
     # Write model_calls with provider termination even on failed runs
     # (for Haiku, this distinguishes end_turn vs tool_use vs max_tokens)
     model_calls = [{"model": model_name, "max_turns": max_turns,
                     "scripted": model_name.startswith("scripted:"),
-                    "usage": _spend_record(active, model_name, completed=False).get("usage", {}),
+                    "usage": spend_record.get("usage", {}),
+                    "outcome_class": resolved_outcome,
+                    "error_class": resolved_error,
+                    "finalization": finalization_public,
+                    "provider_finish_reasons": list(finish_reasons or []),
                     "thinking_blocks_seen": int(getattr(model_obj, "thinking_blocks_seen", 0) or 0) if model_obj is not None else 0,
                     "provider_termination_by_response": termination_by_response,
                     "reasoning_summary": None,
@@ -1565,15 +1991,21 @@ def _write_failed_run(runs_root: Path, ws: Workspace, changes: list[dict],
                    {"schema_version": _SHADOW_SCHEMA,
                     "mode": "shadow", "post_to_github": False,
                     "status": status, "stage": stage, "error": error,
+                    "outcome_class": resolved_outcome,
+                    "error_class": resolved_error,
                     "advisory": [], "unresolved": [], "observations": [],
                     "silence": None,
                     "investigation_notes": [error],
                     "counts": {"verified_proof": 0, "advisory_grounded": 0,
                                "observed_not_material": 0, "unresolved": 0,
                                "refuted_unsupported": 0, "rejected_invalid": 0}})
-    return {"status": status, "stage": stage, "error": error,
-            "run_dir": str(run_dir), "run_id": run_id,
-            "service_version": SERVICE_VERSION}
+    out = {"status": status, "stage": stage, "error": error,
+           "run_dir": str(run_dir), "run_id": run_id,
+           "outcome_class": resolved_outcome, "error_class": resolved_error,
+           "service_version": SERVICE_VERSION}
+    if finalization_public is not None:
+        out["finalization"] = finalization_public
+    return out
 
 
 def _receipt_delivered(receipt: Any, count: int = 1) -> bool:

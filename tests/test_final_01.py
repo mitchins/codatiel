@@ -55,7 +55,8 @@ def test_final_requires_tools_disabled(tmp_path):
     ]
     model=runtime_sdk.ScriptedModel(script)
     out=S.review_local(repo["root"], repo["base"], repo["head"], model=model, model_name="scripted:final", runs_root=tmp_path/"runs", work_root=tmp_path/"work", max_turns=1, enable_final=True)
-    assert out["status"] in ("complete", "inconclusive", "unresolved_empty_final")
+    assert out["status"] in ("complete", "inconclusive", "unresolved_empty_final",
+                             "incomplete_no_tool_use")
 
 def test_final_invalid_json_stays_incomplete(tmp_path):
     repo=_repo(tmp_path)
