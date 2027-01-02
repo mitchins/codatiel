@@ -23,7 +23,7 @@ _MAX_DOC_CHARS = 20_000
 
 
 def _git(repo: Path, *args: str, text: bool = True) -> str | bytes:
-    proc = subprocess.run(["git", "-C", str(repo), *args],  # NOSONAR: fixed git argv list, no shell; local repo
+    proc = subprocess.run(["git", "-C", str(repo), *args],  # NOSONAR - fixed git argv list, no shell; local repo
                           capture_output=True, text=text, check=False)
     if proc.returncode != 0:
         return "" if text else b""
@@ -31,7 +31,7 @@ def _git(repo: Path, *args: str, text: bool = True) -> str | bytes:
 
 
 def _show(repo: Path, rev: str, path: str) -> str | None:
-    proc = subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{path}"],  # NOSONAR: fixed git argv list, no shell; local repo
+    proc = subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{path}"],  # NOSONAR - fixed git argv list, no shell; local repo
                           capture_output=True, check=False)
     if proc.returncode != 0:
         return None

@@ -44,14 +44,14 @@ def _load_json_arg(raw: str | None) -> dict:
     if not raw:
         return {}
     if raw.startswith("@"):
-        raw = Path(raw[1:]).read_text()  # NOSONAR: operator-supplied local benchmark arg
+        raw = Path(raw[1:]).read_text()  # NOSONAR - operator-supplied local benchmark arg
     return json.loads(raw)
 
 
 def _candidate_map(path: Path | str | None) -> dict[str, Any]:
     if not path:
         return {}
-    data = json.loads(Path(path).read_text())  # NOSONAR: operator-supplied local benchmark path
+    data = json.loads(Path(path).read_text())  # NOSONAR - operator-supplied local benchmark path
     cases = data.get("cases", data) if isinstance(data, dict) else data
     if isinstance(cases, dict):
         version = data.get("version") if isinstance(data, dict) else None
@@ -68,7 +68,7 @@ def _candidate_map(path: Path | str | None) -> dict[str, Any]:
 def _adjudications(path: Path | str | None) -> list[dict]:
     if not path:
         return []
-    data = json.loads(Path(path).read_text())  # NOSONAR: operator-supplied local benchmark path
+    data = json.loads(Path(path).read_text())  # NOSONAR - operator-supplied local benchmark path
     return data.get("entries", data) if isinstance(data, dict) else data
 
 
@@ -407,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         if out_dir == results_path.parent.resolve():
             raise SystemExit("rescore refuses to overwrite original results directory; pass a new --out directory")
         out_dir.mkdir(parents=True, exist_ok=True)
-        rows = [json.loads(l) for l in results_path.read_text().splitlines() if l.strip()]  # NOSONAR: operator-supplied local benchmark path
+        rows = [json.loads(l) for l in results_path.read_text().splitlines() if l.strip()]  # NOSONAR - operator-supplied local benchmark path
         for r in rows:
             if r.get("track") in ("autonomous", "focused"):
                 c = cases.get(r.get("case_id"))
@@ -470,10 +470,10 @@ def main(argv: list[str] | None = None) -> int:
     adj = _adjudications(args.adjudications)
     cand_map = _candidate_map(args.candidate_set)
     out_root = Path(args.out)
-    out_root.mkdir(parents=True, exist_ok=True)  # NOSONAR: operator-supplied output directory
+    out_root.mkdir(parents=True, exist_ok=True)  # NOSONAR - operator-supplied output directory
     results: list[dict] = []
     results_path = out_root / "results.jsonl"
-    with results_path.open("w") as results_file:  # NOSONAR: operator-supplied output directory
+    with results_path.open("w") as results_file:  # NOSONAR - operator-supplied output directory
         for case in selected:
             for repeat in range(args.repeats):
                 try:
@@ -526,8 +526,8 @@ def main(argv: list[str] | None = None) -> int:
                     "wall_seconds": rec.get("wall_seconds"),
                 }), flush=True)
     summary = summarize_results(results, profile=args.profile)
-    (out_root / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")  # NOSONAR: operator-supplied output dir
-    (out_root / "scorecard.md").write_text(render_scorecard(summary) + "\n")  # NOSONAR: operator-supplied output dir
+    (out_root / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")  # NOSONAR - operator-supplied output dir
+    (out_root / "scorecard.md").write_text(render_scorecard(summary) + "\n")  # NOSONAR - operator-supplied output dir
     print(json.dumps({"results": str(results_path),
                       "summary": str(out_root / "summary.json"),
                       "scorecard": str(out_root / "scorecard.md")}, indent=1))

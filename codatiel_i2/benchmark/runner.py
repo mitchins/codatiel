@@ -579,7 +579,7 @@ def run_verification_case(case: dict[str, Any], model_spec: dict[str, Any],
 
 
 def load_manifest(path: Path | str) -> dict[str, Any]:
-    return json.loads(Path(path).read_text())  # NOSONAR: operator-supplied local benchmark manifest
+    return json.loads(Path(path).read_text())  # NOSONAR - operator-supplied local benchmark manifest
 
 
 def prepare_case(case: dict[str, Any], clones_root: Path | str) -> dict[str, Any]:
