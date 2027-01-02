@@ -3,10 +3,11 @@
 <p><a href="{{ d["github_url"] }}">{{ d["repo"] }}#{{ d["pr"] }} on GitHub</a></p>
 {% if not d.get("available") %}<p class="warn">{{ d.get("reason", "store unavailable") }}</p>{% endif %}
 {% set cp = d.get("checkpoint") %}
-<h2>Checkpoint</h2>
+{% include "queue.html" %}
+<h2>Checkpoint history</h2>
 {% if cp %}
 <table>
-<tr><th>Status</th><td><span class="chip {{ cp["status"] }}">{{ cp["status"] }}</span></td></tr>
+<tr><th>Stored checkpoint</th><td>{{ cp["status"] }}</td></tr>
 <tr><th>Reviewed head</th><td>{{ cp.get("last_reviewed_head_short") or "—" }}</td></tr>
 <tr><th>Reviewed base</th><td>{{ cp.get("last_reviewed_base_short") or "—" }}</td></tr>
 <tr><th>Last cost USD</th><td>{{ cp.get("last_cost_usd") if cp.get("last_cost_usd") is not none else ("unknown" if cp.get("cost_unknown") else "—") }}</td></tr>

@@ -323,11 +323,15 @@ class Store:
             statuses).fetchone()
         return int(row[0]) if row else 0
 
-    def queued_pairs(self, limit: int) -> list[dict]:
+    def queued_pairs(self, limit: int, *, allowed_repos=None) -> list[dict]:
+        params = sorted(allowed_repos or ())
+        if allowed_repos is not None and not params:
+            return []
+        clause = "AND repo IN (" + ",".join("?" for _ in params) + ") " if params else ""
         rows = self.cx.execute(
             "SELECT repo, pr, base, head, pr_url, pr_created_at, status, "
             "run_dir, model, second_pass FROM pairs WHERE status='queued' "
-            "ORDER BY updated_ts ASC LIMIT ?", (limit,)).fetchall()
+            + clause + "ORDER BY updated_ts ASC LIMIT ?", (*params, limit)).fetchall()
         keys = ("repo", "pr", "base", "head", "pr_url", "pr_created_at",
                 "status", "run_dir", "model", "second_pass")
         return [dict(zip(keys, r)) for r in rows]

@@ -79,7 +79,7 @@ class FakeGH:
             raise RuntimeError("gh api failed: boom")
         if path.endswith(f"/pulls/{PR}"):
             return {"head": {"sha": self.head},
-                    "base": {"sha": self.base},
+                    "base": {"sha": self.base, "repo": {"id": 1}},
                     "state": self.state, "merged": self.merged,
                     "draft": self.draft}
         if "comments" in path:
@@ -90,6 +90,8 @@ class FakeGH:
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     monkeypatch.setenv(C.SWITCH_ENV, "on")
+    from tests.scope_helpers import grant
+    grant(tmp_path)
     st = S.Store(tmp_path / "events.sqlite")
     st.meta_set(C.ARMED_META_KEY, "1000.0")
     yield st
@@ -297,6 +299,11 @@ def _cfg_store(tmp_path, monkeypatch, root, cap="20.0"):
     _env(monkeypatch, tmp_path, root, cap)
     cfg = P.config_from_env()
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    from tests.scope_helpers import grant
+    grant(cfg.state_dir)
+    head = P._git(root, "rev-parse", "HEAD").stdout.strip()
+    base = P._git(root, "rev-parse", "HEAD^").stdout.strip()
+    monkeypatch.setattr(C, "real_gh", FakeGH(head=head, base=base))
     store = S.Store(cfg.state_dir / "events.sqlite")
     P.enable(cfg=cfg, store=store, discover=lambda r: ([], ""))
     return cfg, store
@@ -333,6 +340,7 @@ def test_pipeline_stale_requests_superseded_with_live(tmp_path,
                                                       monkeypatch, gitroot):
     root, a, b = gitroot
     cfg, store = _cfg_store(tmp_path, monkeypatch, root)
+    monkeypatch.setattr(C, "real_gh", FakeGH(head=a, base=a))
     monkeypatch.setattr(P, "get_live_head", lambda repo, pr: a)
     calls = []
     monkeypatch.setattr(P, "request_ack",
@@ -546,6 +554,8 @@ def test_stale_head_never_replaces_live_status(store):
 # never fire for a head the checkpoint shows as reviewed or in flight.
 
 def _armed_store(tmp_path):
+    from tests.scope_helpers import grant
+    grant(tmp_path)
     st = S.Store(tmp_path / "g.sqlite")
     st.meta_set(C.ARMED_META_KEY, "1.0")
     return st

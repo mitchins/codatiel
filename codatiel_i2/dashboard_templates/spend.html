@@ -63,7 +63,7 @@ effective Codatiel limits, not monthly billing unless stated.</p>
 {% set eff = d.get("effective") or {} %}
 {% if eff.get("available") %}
 <table>
-<tr><th>Monthly cap (effective)</th><td>{{ eff.get("monthly_effective_usd") }}</td></tr>
+<tr><th>Cumulative cap (effective)</th><td>{{ eff.get("monthly_effective_usd") }}</td></tr>
 <tr><th>Daily budget (effective)</th><td>{{ eff.get("daily_effective_usd") if eff.get("daily_effective_usd") is not none else "unset" }}</td></tr>
 <tr><th>Per-PR breaker (effective)</th><td>{{ eff.get("per_pr_effective_usd") if eff.get("per_pr_effective_usd") is not none else "—" }}</td></tr>
 <tr><th>Per-review reserve</th><td>{{ eff.get("reserve_usd") }}</td></tr>

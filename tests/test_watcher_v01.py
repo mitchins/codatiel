@@ -46,7 +46,7 @@ def raw_pr(number=1, base="aa" * 20, head="bb" * 20, created=OLD,
 
 def make_mgr(tmp_path: Path, **kw) -> tuple[M.ManagerConfig, S.Store, M.Manager]:
     cfg = M.ManagerConfig(
-        repos=None, recipients=["ops@example.com"],
+        repos=["o/r"], recipients=["ops@example.com"],
         sender="codatiel@example.com", runs_root=tmp_path / "runs",
         work_root=tmp_path / "work", spend_total_cap_usd=5.0,
         spend_seed_usd=0.0, spend_daily_cap_usd=2.0,

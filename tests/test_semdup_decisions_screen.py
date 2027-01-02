@@ -537,3 +537,16 @@ def test_review_ceiling_helper():
     assert _review_ceiling(2.0, None) == 2.0
     assert _review_ceiling(0.1, 0.15) == 0.0  # clamp, never negative
     assert _review_ceiling(None, 0.15) is None
+
+def test_consent_refusal_never_counts_as_provider_usage(monkeypatch):
+    from codatiel_i2 import scope
+    def deny():
+        raise PermissionError("consent changed")
+    monkeypatch.setattr(scope, "require_inference", deny)
+    out = DS.screen_pairs([_pair("a", 0), _pair("b", 1)], mode="eco", head_rev="abc",
+                          evidence_fn=_ev, post_fn=DS._post_decision)
+    assert out["screen_calls"] == 0
+    assert not out["screen_spend_unknown"]
+    assert out["screen_stopped_by_consent"]
+    assert not out["screen_stopped_by_budget"]
+    assert len(out["advanced"]) == 2

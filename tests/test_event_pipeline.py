@@ -690,6 +690,8 @@ def test_cli_ingest_and_status(cfg_store, chain, monkeypatch, tmp_path):
     from agents.model_settings import ModelSettings
     cfg, store = cfg_store
     store.close()
+    from codatiel_i2 import operator_config
+    operator_config.save(cfg.state_dir, {"repos": {REPO: True}})
     terra = runtime_sdk.ScriptedModel([
         runtime_sdk.scripted_tool_call(
             call_id="t1", name="read_file",

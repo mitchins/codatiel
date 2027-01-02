@@ -77,6 +77,16 @@ jobs:
           assert out["status"] == "complete", out
           print("cli-smoke-ok", out["run_id"])
           EOF
+  packaged-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the shipping worker
+        run: docker build -f docker/Dockerfile -t codatiel:acceptance .
+      - name: Exercise installed event worker offline
+        run: docker run --rm --network none -i --entrypoint python codatiel:acceptance -B - < tests/packaged_worker.py
   secret-scan:
     runs-on: ubuntu-latest
     steps:

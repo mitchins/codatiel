@@ -165,6 +165,8 @@ def chat_completion(profile: ModelProfile, messages: list[dict],
                                          headers={**_auth_headers(profile),
                                                   "Content-Type": "application/json"},
                                          method="POST")
+            from codatiel_i2.scope import require_inference
+            require_inference()
             with urllib.request.urlopen(req, timeout=profile.timeout_seconds) as resp:
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
             content = _extract_content(payload)

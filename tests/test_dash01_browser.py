@@ -8,6 +8,7 @@ writes screenshots for the PR evidence bundle.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -26,10 +27,13 @@ def shots(tmp_path: Path) -> Path:
 
 def _launch():
     from playwright.sync_api import sync_playwright
+    pw = None
     try:
         pw = sync_playwright().start()
-        browser = pw.chromium.launch(headless=True)
+        browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CT_TEST_CHROMIUM"))
     except Exception as exc:
+        if pw is not None:
+            pw.stop()
         pytest.skip(f"chromium unavailable: {exc}")
     return pw, browser
 

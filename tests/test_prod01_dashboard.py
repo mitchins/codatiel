@@ -176,12 +176,12 @@ def test_spend_precedence_is_min(tmp_path):
     assert caps2["per_pr_effective_usd"] == 9.0
 
 
-def test_absent_file_falls_back_to_env(tmp_path):
+def test_absent_file_denies_reviews_and_preserves_env_caps(tmp_path):
     settings, source = OC.load(tmp_path / "missing")
     assert source == "absent" and not settings.present
     caps = OC.effective_spend_caps(settings, env_monthly_usd=20.0)
     assert caps["monthly_effective_usd"] == 20.0
-    assert OC.effective_repos(settings, [REPO_A]) == [REPO_A]
+    assert OC.effective_repos(settings, [REPO_A]) == []
     assert OC.effective_model_profile(settings, "terra_only") == "terra_only"
     assert OC.email_sending_allowed(settings) is True
 
