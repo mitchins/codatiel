@@ -1,6 +1,6 @@
-# Codatiel benchmark specification — `codatiel-benchmark-v2.0`
+# Codatiel benchmark specification — `codatiel-benchmark-v2.1`
 
-Status: Phase 3 corrected benchmark. Existing Phase 1/2 artifacts (`qwen4-01/`,
+Status: Phase 3 corrected benchmark (v2.1 follow-up corrections; v2.0 standardised results preserved and separately identifiable). Existing Phase 1/2 artifacts (`qwen4-01/`,
 `inkling-01/`, `qwen4-phase2/`) are preserved as historical diagnostic results
 and are **not directly comparable** to v2 scores without the qualification
 notes in the Phase 3 report.
@@ -25,7 +25,7 @@ is measured separately from harness/infrastructure correctness.
 
 ## 2. Benchmark versioning and preserved baselines
 
-- New corrected benchmark version: **`codatiel-benchmark-v2.0`**
+- New corrected benchmark version: **`codatiel-benchmark-v2.1`** (v2.0 remains recorded in preserved Phase 3 standardised results)
   (`BENCHMARK_VERSION` in `codatiel_i2/benchmark/__init__.py`).
 - Canonical Phase 1/2 baseline (`canonical-service-0.1`, `canonical-minimal-0.1`,
   `qwen4-01`, `inkling-01`, `qwen4-phase2`) is retained unchanged. Its local
@@ -103,9 +103,11 @@ candidates; labels stored only for evaluation).
   ranges within ±5 lines; one-to-one greedy assignment.
 - **Issue-level recall** (separately reported): same path and either
   (a) semantic token overlap ≥ 0.30 between expected title/verdict/notes and
-  finding title/claim/detector words, or (b) line proximity within ±25 lines
-  plus token overlap ≥ 0.15; one-to-one assignment so one finding cannot
-  satisfy two expected issues.
+  finding title/claim/detector words, or (b) line proximity within ±20 lines
+  plus token overlap ≥ 0.20 (semantic-only match requires overlap ≥ 0.55); one-to-one
+  assignment so one finding cannot satisfy two expected issues. v2.1 tightens the
+  earlier v2.0 heuristic after audit found unrelated same-path findings could be
+  over-credited.
 - Both numerator/denominator are reported; controls have no expected findings
   and instead score silence correctness.
 
@@ -149,7 +151,22 @@ stdev and raw values).
 success). Finalization failures are `failed` / stage `finalization_error` /
 `infrastructure_error` and are never collapsed into budget exhaustion.
 
-## 5. Commands
+## 5. Follow-up v2.1 notes
+
+- Model JSON parser accepts **only** unescaped control characters inside JSON
+  strings as a disclosed `lenient_control_chars` transformation (strict JSON is
+  tried first; structural, quote, schema or truncation errors remain invalid).
+- v2.1 review lifecycle closes adapter clients explicitly on the review loop and
+  cancels/drains dangling tasks before loop close; finalization accounting now
+  also records reported reasoning tokens through chat-completions provenance.
+- Versioned adjudication records (e.g. `benchmark-v2/adjudications-v1.1-qwen38.json`)
+  are applied by `rescore` to copies; original standardised model outputs are
+  never modified.
+- v2.0 standardised results (`qwen4-standardised`, `qwen38-standardised`) are
+  preserved. Issue-level scoring changes require separate adjudicated rescoring
+  (e.g. `qwen38-adjudicated`), not silent overwrite.
+
+## 6. Commands
 
 Run from `/data/coding/codatiel-i2/repo` with
 `/data/coding/codatiel-i2/.venv/bin/python`. Model spec shown is Qwen4 on the

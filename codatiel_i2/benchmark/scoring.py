@@ -13,9 +13,9 @@ import re
 from typing import Any, Iterable
 
 STRICT_LINE_TOLERANCE = 5
-ISSUE_LINE_TOLERANCE = 25
-ISSUE_TOKEN_OVERLAP = 0.30
-ISSUE_NEAR_MIN_OVERLAP = 0.15
+ISSUE_LINE_TOLERANCE = 20
+ISSUE_TOKEN_OVERLAP = 0.55
+ISSUE_NEAR_MIN_OVERLAP = 0.20
 
 _STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "when",

@@ -559,10 +559,19 @@ class _SyntheticResult:
 
 
 def _run_review(ws: Workspace, **kwargs: Any) -> dict[str, Any]:
-    """Execute one review with a single coherent model event loop."""
+    """Execute one review with a single coherent model event loop.
+
+    The loop also owns teardown of the adapter client before it closes, so
+    AsyncOpenAI/AsyncAnthropic cleanup tasks are not scheduled after loop
+    teardown (and warnings are not emitted by the client destructor).
+    """
     from codatiel_i2 import runtime_sdk
+    model = kwargs.get("model")
     with runtime_sdk.review_event_loop() as event_loop:
-        return _run_review_impl(ws, event_loop=event_loop, **kwargs)
+        try:
+            return _run_review_impl(ws, event_loop=event_loop, **kwargs)
+        finally:
+            runtime_sdk.close_model_on_loop(model, event_loop)
 
 
 def _run_review_impl(ws: Workspace, *, diff_repo: Path, model: Any,
@@ -1295,6 +1304,29 @@ def _extract_trailing_json(text: str) -> tuple[dict | None, str | None]:
     return None, None
 
 
+def _load_model_json_payload(text: str) -> tuple[Any, list[str]]:
+    """Parse model JSON; permit only unescaped control chars as a disclosed leniency.
+
+    Standard JSON remains the first and preferred path.  If the sole error is a
+    control character inside a string (a common non-substantive LLM escaping
+    defect), retry with ``strict=False`` and record an explicit transformation.
+    Structural/schema/quote/truncation errors are never repaired here.
+    """
+    try:
+        return json.loads(text), []
+    except ValueError as exc:
+        if "control character" not in str(exc).lower():
+            raise
+        try:
+            parsed = json.loads(text, strict=False)
+        except ValueError:
+            raise exc
+        return parsed, [
+            "lenient_control_chars: accepted unescaped control character(s) "
+            "inside JSON string(s)"
+        ]
+
+
 def _parse_model_output(final: Any) -> tuple[dict, list[str]]:
     errors: list[str] = []
     transformation: str | None = None
@@ -1308,7 +1340,8 @@ def _parse_model_output(final: Any) -> tuple[dict, list[str]]:
         text = text.strip()
         transformation = "fence_strip"
     try:
-        parsed = json.loads(text)
+        parsed, json_transform_errors = _load_model_json_payload(text)
+        errors.extend(json_transform_errors)
         if transformation:
             errors.append(f"fence_strip: removed ``` fences (raw length {len(raw_text)}, stripped length {len(text)})")
     except ValueError as exc:

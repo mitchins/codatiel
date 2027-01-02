@@ -289,3 +289,84 @@ def test_finding_status_with_empty_findings_is_invalid_output(tmp_path):
     assert metrics["finalization"]["validation_ok"] is False
     assert metrics["parse_errors"]
     assert any("empty findings" in str(e) or "invalid_status" in str(e) for e in metrics["parse_errors"])
+
+
+class ClosingLoopModel(LoopBoundModel):
+    def __init__(self, script):
+        super().__init__(script)
+        self.closed = False
+        self.close_calls = []
+
+    async def close(self) -> None:
+        self.closed = True
+        self.close_calls.append((id(asyncio.get_running_loop()),
+                                 asyncio.get_running_loop().is_running()))
+
+
+def test_review_closes_adapter_client_on_same_loop_before_close(tmp_path):
+    repo = _repo(tmp_path)
+    model = ClosingLoopModel([_tool_response(), _final_response(_openai_json(summary="ok"))])
+    out = _run(repo, model, tmp_path, max_turns=2, enable_final=True)
+    assert out["status"] == "complete"
+    assert model.closed is True
+    assert len(model.close_calls) == 1
+    close_loop, was_running = model.close_calls[0]
+    assert close_loop == model.loop_ids[0]
+    assert was_running is True
+    assert len(set(model.loop_ids)) == 1
+
+
+def test_review_closes_real_async_openai_client(tmp_path):
+    openai = pytest.importorskip("openai")
+    repo = _repo(tmp_path)
+
+    class OwnedClientModel(LoopBoundModel):
+        def __init__(self, script):
+            super().__init__(script)
+            self.client = openai.AsyncOpenAI(base_url="http://127.0.0.1:9/v1",
+                                              api_key="test-key", max_retries=0)
+
+        async def close(self) -> None:
+            await self.client.close()
+
+    model = OwnedClientModel([_tool_response(), _final_response(_openai_json(summary="ok"))])
+    out = _run(repo, model, tmp_path, max_turns=2, enable_final=True)
+    assert out["status"] == "complete"
+    assert model.client.is_closed() is True
+    assert model.client._client.is_closed is True
+
+
+def test_review_event_loop_cancels_dangling_tasks_before_close():
+    task = None
+    with runtime_sdk.review_event_loop() as loop:
+        task = loop.create_task(asyncio.sleep(60))
+    assert task is not None
+    assert task.done() is True
+    assert task.cancelled() is True
+
+
+def test_lenient_control_character_json_is_disclosed_not_silent():
+    from codatiel_i2.service import _parse_model_output
+    raw = '{"status":"silence","summary":"line one\nline two","findings":[]}'
+    parsed, errors = _parse_model_output(raw)
+    assert parsed["status"] == "silence"
+    assert any("lenient_control_chars" in e for e in errors)
+    bad = '{"status":"silence","summary":"unescaped " quote","findings":[]}'
+    parsed_bad, errors_bad = _parse_model_output(bad)
+    assert parsed_bad["status"] == "unresolved"
+    assert any("unparseable" in e for e in errors_bad)
+
+
+def test_provider_performance_summary_includes_reasoning_tokens():
+    rows = [
+        {"prompt_tokens": 100, "completion_tokens": 20, "reasoning_tokens": 7,
+         "prefill_tps": 1000.0, "decode_tps": 50.0,
+         "draft_tokens": 10, "draft_tokens_accepted": 5},
+        {"prompt_tokens": 200, "completion_tokens": 30, "reasoning_tokens": 11,
+         "prefill_tps": 500.0, "decode_tps": 100.0,
+         "draft_tokens": 20, "draft_tokens_accepted": 12},
+    ]
+    summary = runtime_sdk.summarize_provider_performance(rows)
+    assert summary["reasoning_tokens_total"] == 18
+    assert summary["prefill_tps_weighted"] == 666.67
+    assert summary["decode_tps_weighted"] == 80.0

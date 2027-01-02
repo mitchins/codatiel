@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
+import logging
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +34,7 @@ from codatiel_i2.core.spend import SpendCeilingExceeded, SpendLedger
 # (id(pool) -> loop). Pools bind to their creating loop; a pool owned by
 # a closed loop must be detached before reuse.
 _POOL_LOOP: dict[int, Any] = {}
+_LOGGER = logging.getLogger(__name__)
 
 
 def require_sdk() -> Any:
@@ -82,8 +85,15 @@ def review_event_loop():
         asyncio.set_event_loop(loop)
         yield loop
     finally:
+        # Cancel and drain any stray tasks before closing the loop so adapter
+        # cleanup tasks are not left pending on a closed loop.
         try:
-            asyncio.set_event_loop(previous)
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True))
         except Exception:
             pass
         try:
@@ -91,9 +101,47 @@ def review_event_loop():
         except Exception:
             pass
         try:
+            asyncio.set_event_loop(previous)
+        except Exception:
+            pass
+        try:
             loop.close()
         except Exception:
             pass
+
+
+def close_model_on_loop(model: Any, event_loop: Any = None) -> str | None:
+    """Close an adapter-owned async/sync client on the review loop.
+
+    Prebuilt OpenAI-compatible/Anthropic models hold AsyncOpenAI/AsyncAnthropic
+    clients whose destructors schedule async cleanup tasks; closing them
+    explicitly on the same loop before that loop closes prevents pending
+    ``aclose()`` tasks from running after teardown.  Returns an error string
+    (and logs it) instead of letting cleanup failures replace the review result.
+    """
+    if model is None:
+        return None
+    closer = getattr(model, "close", None)
+    if closer is None:
+        closer = getattr(model, "aclose", None)
+    if not callable(closer):
+        return None
+    try:
+        result = closer()
+        if inspect.isawaitable(result):
+            if event_loop is not None and not event_loop.is_closed():
+                if event_loop.is_running():
+                    raise RuntimeError("review event loop is still running during model close")
+                event_loop.run_until_complete(asyncio.wait_for(result, timeout=30))
+            else:
+                # No loop available: close the un-awaited coroutine instead of
+                # leaking a RuntimeWarning.
+                result.close()
+        return None
+    except Exception as exc:
+        msg = f"{type(exc).__name__}: {exc}"
+        _LOGGER.warning("review model close failed: %s", msg)
+        return msg
 
 
 _RECORDING_CHAT_MODEL_CLASS = None
@@ -131,9 +179,19 @@ def _recording_chat_model_class():
                         })
                     usage = getattr(response, "usage", None)
                     if usage is not None:
+                        details = getattr(usage, "completion_tokens_details", None)
+                        prompt_details = getattr(usage, "prompt_tokens_details", None)
+                        # Chat Completions adapters expose provider-reported
+                        # cache/reasoning usage in their raw response details.
+                        # Mark provenance dynamically so the spend ledger records
+                        # those reported values (and never inferred defaults).
+                        if (details is not None and getattr(details, "reasoning_tokens", None) is not None
+                                or prompt_details is not None and getattr(prompt_details, "cached_tokens", None) is not None):
+                            self.provider_usage_details = True
                         self._provider_performance.append({
                             "prompt_tokens": getattr(usage, "prompt_tokens", None),
                             "completion_tokens": getattr(usage, "completion_tokens", None),
+                            "reasoning_tokens": getattr(details, "reasoning_tokens", None) if details is not None else None,
                             "prefill_tps": getattr(usage, "prompt_tokens_per_second", None),
                             "decode_tps": getattr(usage, "completion_tokens_per_second", None),
                             "draft_tokens": getattr(usage, "draft_tokens", None),
@@ -214,6 +272,8 @@ def summarize_provider_performance(rows: list[dict[str, Any]]) -> dict[str, Any]
     accepted = sum(int(r.get("draft_tokens_accepted") or 0) for r in rows)
     pts = [r.get("prompt_tokens") for r in rows if isinstance(r.get("prompt_tokens"), int)]
     cts = [r.get("completion_tokens") for r in rows if isinstance(r.get("completion_tokens"), int)]
+    reasoning_values = [int(r.get("reasoning_tokens")) for r in rows
+                        if isinstance(r.get("reasoning_tokens"), (int, float))]
     return {
         "requests_with_performance": len([r for r in rows if r.get("prefill_tps") is not None or r.get("decode_tps") is not None]),
         "prefill_tps_weighted": weighted("prompt_tokens", "prefill_tps"),
@@ -221,6 +281,7 @@ def summarize_provider_performance(rows: list[dict[str, Any]]) -> dict[str, Any]
         "draft_tokens": draft,
         "draft_tokens_accepted": accepted,
         "draft_acceptance_pct": round(100.0 * accepted / draft, 2) if draft else None,
+        "reasoning_tokens_total": sum(reasoning_values) if reasoning_values else None,
         "max_prompt_tokens": max(pts) if pts else None,
         "max_completion_tokens": max(cts) if cts else None,
     }

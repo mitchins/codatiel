@@ -104,6 +104,19 @@ def test_strict_vs_issue_level_and_classification():
     assert sc["issue_recall"]["hits"] == 1
 
 
+
+def test_issue_level_rejects_unrelated_same_path_issue():
+    exp = [{"title": "Compact receipts can lose their only retained evidence after a crash",
+            "path": "summary_cli.py", "line_start": 140, "line_end": 146}]
+    unrelated = {"detector": "contracts",
+                 "title": "Unvalidated phase argument in retain() permits symlink/permission escape",
+                 "path": "summary_cli.py", "revision": "head",
+                 "line_start": 112, "line_end": 116,
+                 "claim": "retain() uses the phase argument directly in a path without validating it against a known phase set.",
+                 "evidence_ids": []}
+    assert match_expected_strict(exp, [unrelated])[0]["matched"] is False
+    assert match_expected_issue_level(exp, [unrelated])[0]["matched"] is False
+
 def test_unmatched_is_unresolved_not_false_positive():
     sc = score_case(_case(), [_finding("x.py", 10, "new issue", "possible issue")],
                     review_status="finding", complete=True)

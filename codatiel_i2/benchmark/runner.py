@@ -99,6 +99,18 @@ def _direct_call(model_spec: dict[str, Any], system: str, user: str,
     client = OpenAI(base_url=model_spec["base_url"],
                     api_key=model_spec.get("api_key") or "local",
                     timeout=1800)
+    try:
+        return _direct_call_with_client(client, model_spec, system, user, max_tokens)
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def _direct_call_with_client(client: Any, model_spec: dict[str, Any],
+                             system: str, user: str,
+                             max_tokens: int) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "model": model_spec["model"],
         "messages": [{"role": "system", "content": system},
@@ -288,7 +300,9 @@ def run_autonomous_case(case: dict[str, Any], model_spec: dict[str, Any],
         "provider_performance": metrics.get("provider_performance"),
         "prompt_tokens": usage.get("input_tokens"),
         "generated_tokens": usage.get("output_tokens"),
-        "reasoning_tokens": spend.get("reasoning_output_tokens"),
+        "reasoning_tokens": (spend.get("reasoning_output_tokens")
+                             if spend.get("reasoning_output_tokens") is not None
+                             else (metrics.get("provider_performance") or {}).get("reasoning_tokens_total")),
         "requests": usage.get("requests"),
         "tool_calls": metrics.get("tool_calls"),
         "wall_seconds": metrics.get("wall_seconds", wall),
@@ -404,24 +418,41 @@ def _parse_decisions(text: str) -> tuple[dict, list[str]]:
         if s.startswith("json"):
             s = s[4:].lstrip()
     parsed = None
-    try:
-        parsed = json.loads(s)
-    except Exception:
-        start = s.find("{")
-        end = s.rfind("}")
-        if start >= 0 and end > start:
-            try:
-                parsed = json.loads(s[start:end + 1])
-            except Exception as exc:
-                return {"decisions": []}, [f"unparseable verification output: {exc}"]
-        else:
-            return {"decisions": []}, ["unparseable verification output: no JSON object"]
+    warnings: list[str] = []
+    candidates = [s]
+    start = s.find("{")
+    end = s.rfind("}")
+    if start >= 0 and end > start:
+        candidate = s[start:end + 1]
+        if candidate != s:
+            candidates.append(candidate)
+    last_exc: Exception | None = None
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            break
+        except Exception as exc:
+            last_exc = exc
+            if "control character" in str(exc).lower():
+                try:
+                    parsed = json.loads(candidate, strict=False)
+                    warnings.append(
+                        "lenient_control_chars: accepted unescaped control "
+                        "character(s) inside JSON string(s)")
+                    break
+                except Exception:
+                    pass
+    if parsed is None:
+        return {"decisions": []}, [f"unparseable verification output: {last_exc}"]
     if not isinstance(parsed, dict):
         return {"decisions": []}, ["verification output not an object"]
     decisions = parsed.get("decisions")
     if not isinstance(decisions, list):
         return {"decisions": []}, ["verification output missing decisions list"]
-    return {"decisions": decisions}, []
+    out = {"decisions": decisions}
+    if warnings:
+        out["parse_warnings"] = warnings
+    return out, []
 
 
 def run_verification_case(case: dict[str, Any], model_spec: dict[str, Any],
@@ -474,6 +505,7 @@ def run_verification_case(case: dict[str, Any], model_spec: dict[str, Any],
         "error_class": error_class,
         "completed": completed,
         "parse_errors": parse_errors,
+        "parse_warnings": parsed.get("parse_warnings") or [],
         "decisions": adjudicated,
         "correct_decisions": correct,
         "total_candidates": len(adjudicated),
