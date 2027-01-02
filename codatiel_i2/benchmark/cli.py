@@ -18,8 +18,8 @@ from typing import Any
 from codatiel_i2.benchmark import BENCHMARK_VERSION, TRACKS
 from codatiel_i2.benchmark.runner import (
     FOCUSED_PROMPT_VERSION, VERIFICATION_PROMPT_VERSION,
-    load_manifest, prepare_case, run_autonomous_case, run_focused_case,
-    run_verification_case,
+    load_manifest, model_metadata, prepare_case, run_autonomous_case,
+    run_focused_case, run_verification_case,
 )
 from codatiel_i2.benchmark.scoring import score_case, summarize_scores
 
@@ -507,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
                         "error_class": "infrastructure_error",
                         "error": f"{type(exc).__name__}: {exc}",
                         "findings": [], "parser_repaired": False,
-                        "model": model_spec, "config": cfg,
+                        "model": model_metadata(model_spec), "config": cfg,
                     }
                     if args.track in ("autonomous", "focused"):
                         rec["score"] = score_case(

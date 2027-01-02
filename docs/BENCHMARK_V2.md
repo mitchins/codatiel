@@ -39,9 +39,13 @@ is measured separately from harness/infrastructure correctness.
 - Two configuration categories are kept separate:
   - **Standardised:** common task semantics, evidence access, scoring and
     declared resource budgets. Defaults below.
-  - **Model-optimised:** model-specific reasoning/sampling/budget/orchestration
-    overrides. Permitted, but must be recorded under this profile and never
-    merged into standardised results.
+  - **Model-optimised:** resource-budget, prompt or orchestration overrides
+    beyond the frozen standardised config. Permitted, but must be recorded under
+    this profile and never merged into standardised results. Model-native
+    runtime settings (`reasoning_effort`, `sampling`, `seed`, `extra_body`,
+    transport field mapping, endpoint) are recorded per-model in metadata and
+    allowed in standardised runs; they do not change task semantics, evidence
+    access, prompt versions, scoring or declared resource budgets.
 
 ### Standardised defaults (v2.0)
 

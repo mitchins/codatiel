@@ -853,7 +853,7 @@ def _run_review_impl(ws: Workspace, *, diff_repo: Path, model: Any,
             runtime_sdk.provider_finish_snapshot(recorded_model))
         if is_budget_exhausted:
             partial_result = getattr(exc, "run_data", None)
-            if enable_final:
+            if enable_final and ctx.tool_log:
                 ev: list[dict] = []
                 try:
                     ev = _harvest_tool_evidence(partial_result) if partial_result is not None else []
@@ -1011,9 +1011,9 @@ def _run_review_impl(ws: Workspace, *, diff_repo: Path, model: Any,
     final_tag_success = "finalized_under_budget" if budget_finalized else None
     if enable_final and not budget_finalized:
         # Only finalize if the investigation did not already produce a clean disposition.
-        at_risk = status in ("unresolved_empty_final",
-                             "unresolved_unparseable", "incomplete_budget_exhausted",
-                             "incomplete_output_length")
+        at_risk = (not zero_tools) and status in (
+            "unresolved_empty_final", "unresolved_unparseable",
+            "incomplete_budget_exhausted", "incomplete_output_length")
         if at_risk:
             history = [{"tool": e["tool"], "args": e["args"],
                         "summary": e["summary"]} for e in ctx.tool_log]
@@ -1396,6 +1396,7 @@ def _parse_model_output(final: Any) -> tuple[dict, list[str]]:
     if parsed.get("status") == "silence" and parsed.get("findings"):
         errors.append("silence status with non-empty findings; invalid structured final")
         parsed["status"] = "unresolved"
+        parsed["findings"] = []
     return parsed, errors
 
 

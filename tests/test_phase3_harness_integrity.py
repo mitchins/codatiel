@@ -460,3 +460,12 @@ def test_silence_with_findings_is_invalid_output(tmp_path):
     out = _run(repo, model, tmp_path, max_turns=5)
     assert out["status"] == "unresolved_unparseable"
     assert out["outcome_class"] == "invalid_output"
+
+
+def test_zero_tool_unparseable_cannot_finalize_to_complete(tmp_path):
+    repo = _repo(tmp_path)
+    model = LoopBoundModel([_final_response("not json at all")])
+    out = _run(repo, model, tmp_path, max_turns=2, enable_final=True)
+    assert out["status"] != "complete"
+    assert out["outcome_class"] == "invalid_output"
+    assert out.get("finalization") is None or not out["finalization"].get("attempted")

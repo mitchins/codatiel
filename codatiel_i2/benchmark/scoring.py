@@ -244,16 +244,12 @@ def classify_findings(expected_findings: Iterable[dict],
         elif key in seen_keys:
             category = "duplicate"
             rationale = f"duplicate of emitted finding {seen_keys[key]}"
-        elif _matches_any_expectation(expected, f):
+        elif any(e in seen_expected for e in _matching_expected_indices(expected, f)):
             # A differently worded re-emission of an already-matched expected
             # issue is a duplicate, not a new unresolved finding.
             hit_exps = _matching_expected_indices(expected, f)
-            if any(e in seen_expected for e in hit_exps):
-                category = "duplicate"
-                rationale = f"duplicate wording for already matched expected issue(s) {hit_exps}"
-            else:
-                category = "unresolved"
-                rationale = "unmatched; requires adjudication"
+            category = "duplicate"
+            rationale = f"duplicate wording for already matched expected issue(s) {hit_exps}"
         else:
             adj = _adjudication_for(f, adjudications, case_id=case_id)
             if adj is not None:

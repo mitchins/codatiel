@@ -393,7 +393,7 @@ def expected_location_coverage(bundle: dict[str, Any],
             continue
         covered = False
         for item in included:
-            if item.get("path") != path:
+            if item.get("path") != path or item.get("truncated"):
                 continue
             ls = item.get("line_start")
             le = item.get("line_end") or ls

@@ -3,7 +3,11 @@
   "frozen": "2027-01-02",
   "benchmark_version": "codatiel-benchmark-v2.1",
   "scoring_version": "issue-scoring-v2.1",
-  "tracks": ["autonomous", "focused", "verification"],
+  "tracks": [
+    "autonomous",
+    "focused",
+    "verification"
+  ],
   "standardised_config": {
     "autonomous": {
       "max_turns": 11,
@@ -38,20 +42,33 @@
     "fence_strip": "fence_strip"
   },
   "scoring_policy": {
-    "strict": {"same_path": true, "line_tolerance": 5, "one_to_one": true},
+    "strict": {
+      "same_path": true,
+      "line_tolerance": 5,
+      "one_to_one": true
+    },
     "issue_level": {
       "same_path": true,
       "line_tolerance": 20,
-      "near_min_token_overlap": 0.20,
+      "near_min_token_overlap": 0.2,
       "semantic_only_token_overlap": 0.55,
       "one_to_one": true
     },
-    "expected_finding_status_required": ["finding", "silence"],
+    "expected_finding_status_required": [
+      "finding",
+      "silence"
+    ],
     "finding_status_with_empty_findings": "invalid_output",
     "silence_control_requires": "status=silence and findings=[]"
   },
   "adjudication_policy": {
-    "categories": ["expected", "valid_novel", "duplicate", "incorrect", "unresolved"],
+    "categories": [
+      "expected",
+      "valid_novel",
+      "duplicate",
+      "incorrect",
+      "unresolved"
+    ],
     "unmatched_default": "unresolved",
     "never_auto_false_positive": true,
     "adjudicated_precision_formula": "(expected + valid_novel) / (expected + valid_novel + incorrect)",
@@ -65,7 +82,23 @@
     "infrastructure_failures"
   ],
   "default_model_metadata_required": [
-    "name", "model", "checkpoint", "quantization", "engine",
-    "reasoning_effort", "sampling", "seed", "base_url"
-  ]
+    "name",
+    "model",
+    "checkpoint",
+    "quantization",
+    "engine",
+    "reasoning_effort",
+    "sampling",
+    "seed",
+    "base_url"
+  ],
+  "model_runtime_settings_allowed_in_standardised": [
+    "reasoning_effort",
+    "sampling",
+    "seed",
+    "extra_body",
+    "base_url",
+    "max_tokens_field"
+  ],
+  "model_runtime_settings_note": "Standardised fixes task semantics, evidence access, prompt versions, scoring and declared resource budgets. Model-native reasoning_effort/sampling/seed/transport settings are recorded in model metadata and may differ by model/endpoint; changing those does not alter the standardised task/evidence/budget config. Resource-budget, prompt or orchestration overrides require profile=model-optimised."
 }

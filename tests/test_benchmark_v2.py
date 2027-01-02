@@ -370,12 +370,14 @@ def test_cli_catches_per_case_exception_and_writes_infra_record(tmp_path, monkey
                 "prompt_version": "focused-review-v2.0", "wall_seconds": 0.1,
                 "prompt_tokens": 1, "generated_tokens": 1, "reasoning_tokens": 0}
 
+    monkeypatch.setenv("TEST_BENCH_SECRET", "super-secret-api-key")
     monkeypatch.setattr(cli_mod, "run_focused_case", fake_run)
     monkeypatch.setattr(cli_mod, "prepare_case", lambda case, clones: case)
     rc = cli_mod.main([
         "run", "--track", "focused", "--manifest", str(manifest),
         "--clones", str(tmp_path), "--all-cases", "--model-name", "m",
         "--model", "x", "--base-url", "http://127.0.0.1:9/v1",
+        "--api-key-env", "TEST_BENCH_SECRET",
         "--profile", "model-optimised", "--out", str(out),
     ])
     assert rc == 0
@@ -385,6 +387,7 @@ def test_cli_catches_per_case_exception_and_writes_infra_record(tmp_path, monkey
     assert bad["outcome_class"] == "infrastructure_error"
     assert bad["error_class"] == "infrastructure_error"
     assert "simulated transport failure" in bad["error"]
+    assert "super-secret-api-key" not in (out / "results.jsonl").read_text()
 
 
 def test_scoring_ignores_non_object_findings_without_crashing():
