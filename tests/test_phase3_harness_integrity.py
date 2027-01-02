@@ -469,3 +469,14 @@ def test_zero_tool_unparseable_cannot_finalize_to_complete(tmp_path):
     assert out["status"] != "complete"
     assert out["outcome_class"] == "invalid_output"
     assert out.get("finalization") is None or not out["finalization"].get("attempted")
+
+
+def test_finalization_spending_limit_stop_is_budget_not_infra(tmp_path):
+    from codatiel_i2.core.spend import SpendCeilingExceeded
+    repo = _repo(tmp_path)
+    model = LoopBoundModel([_tool_response(), SpendCeilingExceeded("finalization spend ceiling exceeded")])
+    out = _run(repo, model, tmp_path, max_turns=2, enable_final=True)
+    assert out["outcome_class"] == "budget_ceiling"
+    assert out["error_class"] == "budget_ceiling"
+    assert out["status"] == "incomplete_budget_ceiling"
+    assert out["stage"] == "finalization_budget_ceiling"

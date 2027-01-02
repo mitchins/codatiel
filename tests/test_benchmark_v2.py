@@ -286,13 +286,13 @@ def test_reusable_entry_point_help():
     assert "--model-name" in p.stdout and "--base-url" in p.stdout
 
 
-def test_issue_level_never_below_strict_match():
+def test_strict_location_without_semantic_overlap_is_not_issue_match():
     exp = [{"title": "unrelated wording", "path": "a.py",
             "line_start": 10, "line_end": 12}]
     strict_hit = {"title": "different words", "claim": "nothing shared",
                   "path": "a.py", "line_start": 11, "line_end": 11}
     assert match_expected_strict(exp, [strict_hit])[0]["matched"] is True
-    assert match_expected_issue_level(exp, [strict_hit])[0]["matched"] is True
+    assert match_expected_issue_level(exp, [strict_hit])[0]["matched"] is False
 
 
 def test_rescore_writes_copy_and_preserves_original(tmp_path):
@@ -397,3 +397,51 @@ def test_scoring_ignores_non_object_findings_without_crashing():
                     review_status="finding", complete=True)
     assert sc["expected_total"] == 1
     assert sc["counts"]["expected"] == 1
+
+
+def test_pretruncated_diff_is_not_counted_as_evidence_coverage(repo):
+    # Add a large changed file so the diff entry hits max_chars pre-truncation.
+    root = repo["root"]
+    big = root / "huge.py"
+    big.write_text("\n".join(f"LINE_{i} = {i}" for i in range(1200)) + "\n")
+    _git(root, "add", "huge.py")
+    _git(root, "commit", "-qm", "huge")
+    base2 = repo["head"]
+    big.write_text("\n".join(f"LINE_{i} = {i}" for i in range(1200))
+                   + "\nLINE_1300 = 1300\n")
+    _git(root, "add", "huge.py")
+    _git(root, "commit", "-qm", "huge2")
+    head2 = _git(root, "rev-parse", "HEAD")
+    bundle = build_focused_context(root, base2, head2, budget_chars=12000)
+    truncated = [i for i in bundle["included"] if i["path"] == "huge.py" and i.get("truncated")]
+    assert truncated
+    cov = expected_location_coverage(bundle, [{"title": "last line", "path": "huge.py",
+                                               "line_start": 1300, "line_end": 1300}])
+    assert cov[0]["covered"] is False
+
+
+def test_verification_invalid_or_missing_verdict_is_not_completed(repo, tmp_path):
+    case = _case(expected=[])
+    case["_repo_root"] = str(repo["root"])
+    case["base_sha"], case["head_sha"] = repo["base"], repo["head"]
+    entry = {"version": "v-test", "candidates": [
+        {"candidate_id": "g1", "truth": "genuine",
+         "finding": _finding("helper.py", 1, "limit changed", "LIMIT changed")},
+        {"candidate_id": "d1", "truth": "incorrect",
+         "finding": _finding("README.md", 1, "wrong", "style only")},
+    ]}
+
+    def call_invalid(model_spec, system, user, max_tokens):
+        return {"content": json.dumps({"decisions": [
+            {"candidate_id": "g1", "verdict": "maybe", "rationale": "?"}]}),
+            "finish_reason": "stop", "wall_seconds": 0.1,
+            "prompt_tokens": 10, "completion_tokens": 5, "reasoning_tokens": 0}
+
+    model_spec = {"name": "fake", "model": "fake", "call_fn": call_invalid}
+    rec = run_verification_case(case, model_spec,
+                                {"max_tokens": 1024, "context_budget_chars": 20000},
+                                entry, tmp_path / "out")
+    assert rec["completed"] is False
+    assert rec["outcome_class"] == "invalid_output"
+    assert rec["invalid_verdicts"]
+    assert rec["missing_decisions"] == ["d1"]

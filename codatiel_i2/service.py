@@ -390,7 +390,7 @@ def _exception_error_class(exc: BaseException, finish_reasons: list[Any] | None 
     name = type(exc).__name__
     if name == "MaxTurnsExceeded":
         return OUTCOME_INVESTIGATION_BUDGET
-    if name in ("BudgetCeilingExceeded", "PricingUnbounded"):
+    if name in ("BudgetCeilingExceeded", "PricingUnbounded", "SpendCeilingExceeded"):
         return OUTCOME_BUDGET_CEILING
     if _has_length_finish(finish_reasons or []):
         return OUTCOME_OUTPUT_LENGTH
@@ -447,6 +447,15 @@ def _usage_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
         except Exception:
             out[key] = None
     return out
+
+
+def _finalization_failure_classification(finalization: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Map a failed finalization to (status, stage, outcome_class, error_class)."""
+    if finalization.get("error_class") == OUTCOME_BUDGET_CEILING:
+        return ("incomplete_budget_ceiling", "finalization_budget_ceiling",
+                OUTCOME_BUDGET_CEILING, OUTCOME_BUDGET_CEILING)
+    return ("failed", "finalization_error",
+            OUTCOME_INFRASTRUCTURE, OUTCOME_INFRASTRUCTURE)
 
 
 def _perform_finalization(
@@ -872,14 +881,17 @@ def _run_review_impl(ws: Workspace, *, diff_repo: Path, model: Any,
                     trigger="max_turns")
                 finish_now = finish_now + list(finalization_meta.get("finish_reasons") or [])
                 if finalization_meta.get("error"):
+                    f_status, f_stage, f_outcome, f_err = (
+                        _finalization_failure_classification(finalization_meta))
                     return _write_failed(
-                        stage="finalization_error",
+                        stage=f_stage,
                         error=(f"turn budget exhausted after {max_turns} turns; "
-                               f"finalization infrastructure failure: {finalization_meta['error']}"),
-                        status="failed", partial_result=partial_result,
+                               f"finalization failure ({f_outcome}): "
+                               f"{finalization_meta['error']}"),
+                        status=f_status, partial_result=partial_result,
                         finalization=finalization_meta,
-                        outcome_class=OUTCOME_INFRASTRUCTURE,
-                        error_class=OUTCOME_INFRASTRUCTURE,
+                        outcome_class=f_outcome,
+                        error_class=f_err,
                         finish_reasons=finish_now)
                 if finalization_meta.get("validation_ok"):
                     synth = _SyntheticResult(partial_result, finalization_meta)
@@ -1029,14 +1041,16 @@ def _run_review_impl(ws: Workspace, *, diff_repo: Path, model: Any,
                 all_finish = runtime_sdk.provider_finish_delta(
                     initial_finish_snapshot,
                     runtime_sdk.provider_finish_snapshot(recorded_model))
+                f_status, f_stage, f_outcome, f_err = (
+                    _finalization_failure_classification(finalization_meta))
                 return _write_failed(
-                    stage="finalization_error",
-                    error=("finalization infrastructure failure: "
+                    stage=f_stage,
+                    error=(f"finalization failure ({f_outcome}): "
                            + finalization_meta["error"]),
-                    status="failed", partial_result=result,
+                    status=f_status, partial_result=result,
                     finalization=finalization_meta,
-                    outcome_class=OUTCOME_INFRASTRUCTURE,
-                    error_class=OUTCOME_INFRASTRUCTURE,
+                    outcome_class=f_outcome,
+                    error_class=f_err,
                     finish_reasons=all_finish)
             if finalization_meta.get("validation_ok"):
                 parsed = finalization_meta.get("parsed") or parsed

@@ -202,15 +202,18 @@ def build_focused_context(repo_root: Path | str, base_sha: str, head_sha: str,
             max_chars: int | None = None, allow_truncate: bool = False) -> None:
         if not text:
             return
+        pre_truncated = False
         if max_chars is not None and len(text) > max_chars:
             text = text[:max_chars] + "\n...[truncated for focused context budget]"
+            pre_truncated = True
         key = (kind, path, line_start, line_end)
         if key in seen:
             return
         seen.add(key)
         entries.append({"kind": kind, "path": path, "line_start": line_start,
                         "line_end": line_end, "text": text,
-                        "priority": priority, "allow_truncate": allow_truncate})
+                        "priority": priority, "allow_truncate": allow_truncate,
+                        "pre_truncated": pre_truncated})
 
     changed_sources: list[str] = []
     changed_tests: list[str] = []
@@ -336,7 +339,7 @@ def build_focused_context(repo_root: Path | str, base_sha: str, head_sha: str,
                       if ent.get("line_start") else "")
                    + " =====\n")
         body = ent["text"]
-        truncated = False
+        truncated = bool(ent.get("pre_truncated"))
         if used + len(heading) + len(body) + 1 > budget:
             remaining = budget - used - len(heading) - 1
             if ent.get("allow_truncate") and remaining > 500:

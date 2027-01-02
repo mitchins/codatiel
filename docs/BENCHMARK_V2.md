@@ -108,10 +108,11 @@ candidates; labels stored only for evaluation).
 - **Issue-level recall** (separately reported): same path and either
   (a) semantic token overlap ≥ 0.55 between expected title/verdict/notes and
   finding title/claim/detector words, or (b) line proximity within ±20 lines
-  plus token overlap ≥ 0.20 (semantic-only match requires overlap ≥ 0.55); one-to-one
-  assignment so one finding cannot satisfy two expected issues. v2.1 tightens the
-  earlier v2.0 heuristic after audit found unrelated same-path findings could be
-  over-credited.
+  plus token overlap ≥ 0.20; one-to-one assignment so one finding cannot satisfy
+  two expected issues. Semantic overlap is mandatory: a strict ±5-line location
+  match without semantic overlap does **not** count as an issue-level match.
+  v2.1 tightens the earlier v2.0 heuristic after audit found unrelated same-path
+  findings could be over-credited.
 - Both numerator/denominator are reported; controls have no expected findings
   and instead score silence correctness.
 
@@ -182,6 +183,10 @@ success). Finalization failures are `failed` / stage `finalization_error` /
   autonomous tracks sequentially and writes `combined-summary.json` and
   per-track outputs. Corpus paths can be flags or
   `CODATIEL_BENCHMARK_{MANIFEST,CLONES,CANDIDATES,ADJUDICATIONS}` env vars.
+- Truncated or pre-truncated context sections are marked `truncated` and excluded
+  from expected-location evidence-coverage credit. Verification responses that
+  omit a candidate decision, supply an invalid verdict, or omit a verdict are
+  `invalid_output`/incomplete, not completed runs.
 - Reliability metrics explicitly expose `parser_repaired_count`,
   `parser_repaired_cases`, `parser_repair_rate`, `invalid_output_count` and
   `infrastructure_failures`; parser repairs are never silent.

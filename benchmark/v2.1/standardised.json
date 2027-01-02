@@ -52,7 +52,9 @@
       "line_tolerance": 20,
       "near_min_token_overlap": 0.2,
       "semantic_only_token_overlap": 0.55,
-      "one_to_one": true
+      "one_to_one": true,
+      "semantic_overlap_required": true,
+      "strict_location_alone_does_not_imply_issue_match": true
     },
     "expected_finding_status_required": [
       "finding",
@@ -100,5 +102,17 @@
     "base_url",
     "max_tokens_field"
   ],
-  "model_runtime_settings_note": "Standardised fixes task semantics, evidence access, prompt versions, scoring and declared resource budgets. Model-native reasoning_effort/sampling/seed/transport settings are recorded in model metadata and may differ by model/endpoint; changing those does not alter the standardised task/evidence/budget config. Resource-budget, prompt or orchestration overrides require profile=model-optimised."
+  "model_runtime_settings_note": "Standardised fixes task semantics, evidence access, prompt versions, scoring and declared resource budgets. Model-native reasoning_effort/sampling/seed/transport settings are recorded in model metadata and may differ by model/endpoint; changing those does not alter the standardised task/evidence/budget config. Resource-budget, prompt or orchestration overrides require profile=model-optimised.",
+  "coverage_policy": {
+    "truncated_context_excluded_from_coverage": true,
+    "pre_truncated_evidence_marked_truncated": true
+  },
+  "verification_policy": {
+    "missing_candidate_decision": "invalid_output",
+    "invalid_verdict": "invalid_output",
+    "valid_verdicts": [
+      "confirm",
+      "reject"
+    ]
+  }
 }

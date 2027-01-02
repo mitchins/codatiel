@@ -503,13 +503,26 @@ def run_verification_case(case: dict[str, Any], model_spec: dict[str, Any],
     by_id = {str(d.get("candidate_id")): d for d in decisions if isinstance(d, dict)}
     truth = {str(c.get("candidate_id")): c.get("truth") for c in candidates}
     missing_decisions = [cid for cid in truth if str(cid) not in by_id]
+    invalid_verdicts = []
+    for cid in truth:
+        dec = by_id.get(str(cid))
+        if dec is not None:
+            raw_verdict = dec.get("verdict")
+            norm = str(raw_verdict).strip().lower() if isinstance(raw_verdict, str) else ""
+            if norm not in ("confirm", "reject"):
+                invalid_verdicts.append(f"{cid}:{raw_verdict!r}")
     if missing_decisions:
         parse_errors = list(parse_errors) + [
             "missing_candidate_decisions: " + ",".join(missing_decisions)]
+    if invalid_verdicts:
+        parse_errors = list(parse_errors) + [
+            "invalid_candidate_verdicts: " + ",".join(invalid_verdicts)]
     adjudicated = []
     for cid, true_label in truth.items():
         dec = by_id.get(str(cid))
-        verdict = str((dec or {}).get("verdict") or "missing").lower()
+        raw_verdict = (dec or {}).get("verdict")
+        verdict = (str(raw_verdict).strip().lower()
+                   if isinstance(raw_verdict, str) and raw_verdict.strip() else "missing")
         expected_verdict = "confirm" if true_label == "genuine" else "reject"
         adjudicated.append({
             "candidate_id": cid,
@@ -548,6 +561,7 @@ def run_verification_case(case: dict[str, Any], model_spec: dict[str, Any],
         "completed": completed,
         "parse_errors": parse_errors,
         "missing_decisions": missing_decisions,
+        "invalid_verdicts": invalid_verdicts,
         "parse_warnings": parsed.get("parse_warnings") or [],
         "parser_repaired": any(any(tag in str(e) for tag in (
             "lenient_control_chars", "repaired_trailing_json", "fence_strip"))

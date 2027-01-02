@@ -66,6 +66,20 @@ def _text_overlap(expected: dict, finding: dict) -> float:
     return len(e & f) / min(len(e), len(f))
 
 
+def _issue_match_score(exp: dict, f: dict, *,
+                       line_tolerance: int = ISSUE_LINE_TOLERANCE,
+                       token_overlap: float = ISSUE_TOKEN_OVERLAP) -> float | None:
+    """Shared issue-level predicate: semantic overlap is mandatory."""
+    if str(f.get("path") or "") != str(exp.get("path") or ""):
+        return None
+    near = _lines_overlap(exp, f, line_tolerance)
+    overlap = _text_overlap(exp, f)
+    if not (overlap >= token_overlap
+            or (near and overlap >= ISSUE_NEAR_MIN_OVERLAP)):
+        return None
+    return overlap + (0.5 if near else 0.0)
+
+
 def _unique_matches(expected: list[dict], findings: list[dict],
                     pair_fn) -> list[tuple[int, int] | None]:
     """Greedy one-to-one assignment: one finding cannot satisfy two expected issues."""
@@ -129,19 +143,8 @@ def match_expected_issue_level(expected_findings: Iterable[dict],
     fs = [f for f in (findings or []) if isinstance(f, dict)]
 
     def pair(exp: dict, f: dict) -> float | None:
-        if str(f.get("path") or "") != str(exp.get("path") or ""):
-            return None
-        strict = _lines_overlap(exp, f, STRICT_LINE_TOLERANCE)
-        near = _lines_overlap(exp, f, line_tolerance)
-        overlap = _text_overlap(exp, f)
-        if not (strict
-                or overlap >= token_overlap
-                or (near and overlap >= ISSUE_NEAR_MIN_OVERLAP)):
-            return None
-        # Every strict historical match is necessarily an issue-level match;
-        # give strict assignments priority so issue recall cannot fall below
-        # strict recall under one-to-one assignment.
-        return overlap + (3.0 if strict else (0.5 if near else 0.0))
+        return _issue_match_score(exp, f, line_tolerance=line_tolerance,
+                                  token_overlap=token_overlap)
 
     matches = _unique_matches(expected, fs, pair)
     out: list[dict] = []
@@ -193,13 +196,7 @@ def _adjudication_for(finding: dict,
 
 
 def _issue_match_condition(exp: dict, f: dict) -> bool:
-    if str(f.get("path") or "") != str(exp.get("path") or ""):
-        return False
-    strict = _lines_overlap(exp, f, STRICT_LINE_TOLERANCE)
-    near = _lines_overlap(exp, f, ISSUE_LINE_TOLERANCE)
-    overlap = _text_overlap(exp, f)
-    return (strict or overlap >= ISSUE_TOKEN_OVERLAP
-            or (near and overlap >= ISSUE_NEAR_MIN_OVERLAP))
+    return _issue_match_score(exp, f) is not None
 
 
 def _matches_any_expectation(expected: list[dict], finding: dict) -> bool:
