@@ -102,7 +102,7 @@ candidates; labels stored only for evaluation).
 - **Strict historical recall** (continuity): same repo-relative path and line
   ranges within ±5 lines; one-to-one greedy assignment.
 - **Issue-level recall** (separately reported): same path and either
-  (a) semantic token overlap ≥ 0.30 between expected title/verdict/notes and
+  (a) semantic token overlap ≥ 0.55 between expected title/verdict/notes and
   finding title/claim/detector words, or (b) line proximity within ±20 lines
   plus token overlap ≥ 0.20 (semantic-only match requires overlap ≥ 0.55); one-to-one
   assignment so one finding cannot satisfy two expected issues. v2.1 tightens the
@@ -229,7 +229,8 @@ python -m codatiel_i2.benchmark.cli run --track verification \
 python -m codatiel_i2.benchmark.cli rescore \
   --results <out>/results.jsonl \
   --manifest /data/coding/codatiel-i2/regression-suite/manifest.json \
-  --adjudications /data/coding/codatiel-i2/benchmark-v2/adjudications.json
+  --adjudications /data/coding/codatiel-i2/benchmark-v2/adjudications.json \
+  --out <new-adjudicated-output-dir>
 ```
 
 Artifacts per run directory: `results.jsonl` (raw run records + parsed
@@ -238,7 +239,7 @@ verification prompt/response/context-manifest under `artifacts/`; autonomous
 runs retain full service run artifacts including `finalization.json` and
 `model_output.json`.
 
-## 6. Historical baseline calibration (no new frontier spend)
+## 8. Historical baseline calibration (no new frontier spend)
 Preserved production/fresh baseline outputs in
 `regression-suite/benchmarks/baselines.json` scored under the v2 scoring
 rules: Terra `gpt-6.1-terra` = 13/13 strict, 13/13 issue-level, both silence

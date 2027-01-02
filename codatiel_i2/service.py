@@ -390,6 +390,8 @@ def _exception_error_class(exc: BaseException, finish_reasons: list[Any] | None 
     name = type(exc).__name__
     if name == "MaxTurnsExceeded":
         return OUTCOME_INVESTIGATION_BUDGET
+    if name in ("BudgetCeilingExceeded", "PricingUnbounded"):
+        return OUTCOME_BUDGET_CEILING
     if _has_length_finish(finish_reasons or []):
         return OUTCOME_OUTPUT_LENGTH
     text = f"{name}: {exc}".lower()
@@ -408,6 +410,10 @@ def _classify_outcome(status: str, stage: str | None = None, *,
                       exception_kind: str | None = None) -> tuple[str, str | None]:
     """Return (outcome_class, error_class) from explicit run facts."""
     fin = finalization or {}
+    if status == "complete":
+        return OUTCOME_COMPLETE, None
+    if status == "inconclusive":
+        return OUTCOME_INCONCLUSIVE, None
     if exception_kind == OUTCOME_OUTPUT_LENGTH or _has_length_finish(finish_reasons or []):
         return OUTCOME_OUTPUT_LENGTH, OUTCOME_OUTPUT_LENGTH
     if fin.get("error"):
@@ -416,10 +422,6 @@ def _classify_outcome(status: str, stage: str | None = None, *,
         return OUTCOME_INFRASTRUCTURE, OUTCOME_INFRASTRUCTURE
     if exception_kind == OUTCOME_INVESTIGATION_BUDGET:
         return OUTCOME_INVESTIGATION_BUDGET, OUTCOME_INVESTIGATION_BUDGET
-    if status == "complete":
-        return OUTCOME_COMPLETE, None
-    if status == "inconclusive":
-        return OUTCOME_INCONCLUSIVE, None
     if status == "failed" or stage in ("finalization_error", "agent"):
         return OUTCOME_INFRASTRUCTURE, OUTCOME_INFRASTRUCTURE
     if status == "incomplete_budget_ceiling" or stage == "budget_ceiling":
@@ -1009,7 +1011,7 @@ def _run_review_impl(ws: Workspace, *, diff_repo: Path, model: Any,
     final_tag_success = "finalized_under_budget" if budget_finalized else None
     if enable_final and not budget_finalized:
         # Only finalize if the investigation did not already produce a clean disposition.
-        at_risk = status in ("incomplete_no_tool_use", "unresolved_empty_final",
+        at_risk = status in ("unresolved_empty_final",
                              "unresolved_unparseable", "incomplete_budget_exhausted",
                              "incomplete_output_length")
         if at_risk:
@@ -1044,13 +1046,16 @@ def _run_review_impl(ws: Workspace, *, diff_repo: Path, model: Any,
                 final_tag_success = "finalized_under_budget"
             else:
                 final_tag_success = None
-                if finalization_meta.get("parsed") is not None:
-                    parsed = finalization_meta.get("parsed") or parsed
                 parse_errors = list(finalization_meta.get("parse_errors") or [])
                 if _has_length_finish(finalization_meta.get("finish_reasons") or []):
                     status = "incomplete_output_length"
                 else:
                     status = "unresolved_unparseable"
+                # A rejected finalization is not a model finding; keep raw
+                # response in finalization.json, but never emit its findings.
+                parsed = {"status": "unresolved", "findings": [],
+                          "summary": "finalization rejected: "
+                                     + str(finalization_meta.get("validation_reason") or "invalid")}
     model_findings, model_rows = _dispose_model_findings(
         parsed, ctx, tool_evidence, changed_paths)
     detector_rows, observations = _dispose_detector_findings(
@@ -1381,8 +1386,15 @@ def _parse_model_output(final: Any) -> tuple[dict, list[str]]:
     if not isinstance(parsed.get("findings", []), list):
         errors.append("findings not a list; dropped")
         parsed["findings"] = []
+    if parsed.get("findings") and any(not isinstance(f, dict) for f in parsed["findings"]):
+        errors.append("findings must be objects; invalid structured final")
+        parsed["findings"] = []
+        parsed["status"] = "unresolved"
     if parsed.get("status") == "finding" and not parsed.get("findings"):
         errors.append("finding status with empty findings; invalid structured final")
+        parsed["status"] = "unresolved"
+    if parsed.get("status") == "silence" and parsed.get("findings"):
+        errors.append("silence status with non-empty findings; invalid structured final")
         parsed["status"] = "unresolved"
     return parsed, errors
 
@@ -1910,10 +1922,13 @@ def _write_failed_run(runs_root: Path, ws: Workspace, changes: list[dict],
     write_json(run_dir / "prompt_provenance.json", provenance)
     _write_finalization_artifact(run_dir, finalization)
     if finalization is not None:
+        mo_parsed = finalization.get("parsed")
+        if not finalization.get("validation_ok"):
+            mo_parsed = {"status": "unresolved", "findings": []}
         write_json(run_dir / "model_output.json",
                    {"schema_version": "codatiel_i2.model_output.v1",
                     "final_output": finalization.get("response_text"),
-                    "parsed": finalization.get("parsed"),
+                    "parsed": mo_parsed,
                     "parse_errors": finalization.get("parse_errors") or [],
                     "outcome_class": resolved_outcome,
                     "error_class": resolved_error,

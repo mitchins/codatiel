@@ -21,7 +21,7 @@ from codatiel_i2.benchmark.runner import (
     load_manifest, prepare_case, run_autonomous_case, run_focused_case,
     run_verification_case,
 )
-from codatiel_i2.benchmark.scoring import summarize_scores
+from codatiel_i2.benchmark.scoring import score_case, summarize_scores
 
 STANDARDISED_CONFIGS = {
     "autonomous": {
@@ -52,7 +52,17 @@ def _candidate_map(path: Path | str | None) -> dict[str, Any]:
     if not path:
         return {}
     data = json.loads(Path(path).read_text())
-    return data.get("cases", data)
+    cases = data.get("cases", data) if isinstance(data, dict) else data
+    if isinstance(cases, dict):
+        version = data.get("version") if isinstance(data, dict) else None
+        schema = data.get("schema") if isinstance(data, dict) else None
+        for entry in cases.values():
+            if isinstance(entry, dict):
+                if version:
+                    entry.setdefault("version", version)
+                if schema:
+                    entry.setdefault("schema", schema)
+    return cases
 
 
 def _adjudications(path: Path | str | None) -> list[dict]:
@@ -183,7 +193,7 @@ def summarize_results(results: list[dict], *, profile: str = "standardised") -> 
                 1 for r in rows if r.get("outcome_class") == "infrastructure_error"
                 or r.get("error_class") == "infrastructure_error")
             ent["invalid_output_count"] = sum(
-                1 for r in rows if r.get("outcome_class") == "invalid_output")
+                1 for r in rows if r.get("outcome_class") in ("invalid_output", "output_length_exhausted"))
             for metric in ("prompt_tokens", "generated_tokens", "reasoning_tokens", "wall_seconds"):
                 vs = [r.get(metric) for r in rows if isinstance(r.get(metric), (int, float))]
                 if vs:
@@ -209,8 +219,7 @@ def summarize_results(results: list[dict], *, profile: str = "standardised") -> 
             "parser_repaired_cases": repaired,
             "parser_repair_rate": round(len(repaired) / len(rows), 4) if rows else None,
             "invalid_output_count": sum(
-                1 for r in rows if r.get("outcome_class") in ("invalid_output", "output_length_exhausted")
-                or bool(r.get("parse_errors"))),
+                1 for r in rows if r.get("outcome_class") in ("invalid_output", "output_length_exhausted")),
             "infrastructure_failures": sum(
                 1 for r in rows if r.get("outcome_class") == "infrastructure_error"
                 or r.get("error_class") == "infrastructure_error"),
@@ -299,6 +308,19 @@ def render_scorecard(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _validate_profile_config(track: str, cfg: dict[str, Any], profile: str) -> None:
+    if profile != "standardised":
+        return
+    base = STANDARDISED_CONFIGS[track]
+    overrides = {k: v for k, v in cfg.items()
+                 if k not in ("profile", "benchmark_version") and base.get(k) != v}
+    if overrides:
+        raise SystemExit(
+            "standardised profile forbids resource/task overrides "
+            f"for {track}: {overrides}; use --profile model-optimised for "
+            "adapted configurations")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Codatiel versioned benchmark runner")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -346,6 +368,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     rescore.add_argument("--manifest", required=True)
     rescore.add_argument("--adjudications", default=None)
     rescore.add_argument("--profile", default="standardised")
+    rescore.add_argument("--out", required=True,
+                         help="new directory for copied rescored results/summary/scorecard; originals are never overwritten")
     return ap
 
 
@@ -375,11 +399,14 @@ def _make_config(args, track: str) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     if args.command == "rescore":
-        from codatiel_i2.benchmark.scoring import score_case
         manifest = load_manifest(args.manifest)
         cases = {c["id"]: c for c in manifest["cases"]}
         adj = _adjudications(args.adjudications)
         results_path = Path(args.results)
+        out_dir = Path(args.out).resolve()
+        if out_dir == results_path.parent.resolve():
+            raise SystemExit("rescore refuses to overwrite original results directory; pass a new --out directory")
+        out_dir.mkdir(parents=True, exist_ok=True)
         rows = [json.loads(l) for l in results_path.read_text().splitlines() if l.strip()]
         for r in rows:
             if r.get("track") in ("autonomous", "focused"):
@@ -389,12 +416,12 @@ def main(argv: list[str] | None = None) -> int:
                         c, r.get("findings") or [], adjudications=adj,
                         review_status=r.get("review_status"),
                         complete=bool(r.get("completed")))
-        results_path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        out_results = out_dir / "results.jsonl"
+        out_results.write_text("".join(json.dumps(r) + "\n" for r in rows))
         summary = summarize_results(rows, profile=args.profile)
-        out_dir = results_path.parent
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
         (out_dir / "scorecard.md").write_text(render_scorecard(summary) + "\n")
-        print(json.dumps({"results": str(results_path),
+        print(json.dumps({"results": str(out_results),
                           "summary": str(out_dir / "summary.json"),
                           "scorecard": str(out_dir / "scorecard.md")}, indent=1))
         return 0
@@ -410,6 +437,15 @@ def main(argv: list[str] | None = None) -> int:
     if not selected:
         raise SystemExit("no cases selected; use --all-cases or --case")
     cfg = _make_config(args, args.track)
+    _validate_profile_config(args.track, cfg, args.profile)
+    if args.profile == "standardised":
+        missing = [name for name, value in (
+            ("--checkpoint", args.checkpoint),
+            ("--quantization", args.quantization),
+            ("--engine", args.engine)) if not value]
+        if missing:
+            raise SystemExit("standardised runs require model metadata: "
+                             + ", ".join(missing))
     sampling = _load_json_arg(args.sampling)
     extra_body = _load_json_arg(args.extra_body)
     api_key = args.api_key
@@ -436,44 +472,59 @@ def main(argv: list[str] | None = None) -> int:
     out_root = Path(args.out)
     out_root.mkdir(parents=True, exist_ok=True)
     results: list[dict] = []
-    for case in selected:
-        prepared = prepare_case(case, args.clones)
-        for repeat in range(args.repeats):
-            if args.track == "autonomous":
-                rec = run_autonomous_case(prepared, model_spec, cfg, out_root, repeat=repeat)
-                rec["score"] = __import__("codatiel_i2.benchmark.scoring", fromlist=["score_case"]).score_case(
-                    case, rec.get("findings") or [],
-                    adjudications=adj,
-                    review_status=rec.get("review_status"),
-                    complete=bool(rec.get("completed")))
-            elif args.track == "focused":
-                rec = run_focused_case(prepared, model_spec, cfg, out_root, repeat=repeat)
-                rec["score"] = __import__("codatiel_i2.benchmark.scoring", fromlist=["score_case"]).score_case(
-                    case, rec.get("findings") or [],
-                    adjudications=adj,
-                    review_status=rec.get("review_status"),
-                    complete=bool(rec.get("completed")))
-            else:
-                if case["id"] not in cand_map:
-                    raise SystemExit(f"no candidates for {case['id']} in {args.candidate_set}")
-                entry = cand_map[case["id"]]
-                if isinstance(entry, list):
-                    entry = {"candidates": entry}
-                rec = run_verification_case(prepared, model_spec, cfg, entry,
-                                            out_root, repeat=repeat)
-            results.append(rec)
-            print(json.dumps({
-                "track": args.track, "case": case["id"], "repeat": repeat,
-                "completed": rec.get("completed"),
-                "review_status": rec.get("review_status"),
-                "findings": len(rec.get("findings") or []),
-                "accuracy": rec.get("accuracy"),
-                "wall_seconds": rec.get("wall_seconds"),
-            }), flush=True)
     results_path = out_root / "results.jsonl"
-    with results_path.open("w") as f:
-        for r in results:
-            f.write(json.dumps(r) + "\n")
+    with results_path.open("w") as results_file:
+        for case in selected:
+            for repeat in range(args.repeats):
+                try:
+                    prepared = prepare_case(case, args.clones)
+                    if args.track == "autonomous":
+                        rec = run_autonomous_case(prepared, model_spec, cfg, out_root, repeat=repeat)
+                        rec["score"] = score_case(
+                            case, rec.get("findings") or [], adjudications=adj,
+                            review_status=rec.get("review_status"),
+                            complete=bool(rec.get("completed")))
+                    elif args.track == "focused":
+                        rec = run_focused_case(prepared, model_spec, cfg, out_root, repeat=repeat)
+                        rec["score"] = score_case(
+                            case, rec.get("findings") or [], adjudications=adj,
+                            review_status=rec.get("review_status"),
+                            complete=bool(rec.get("completed")))
+                    else:
+                        if case["id"] not in cand_map:
+                            raise SystemExit(f"no candidates for {case['id']} in {args.candidate_set}")
+                        entry = cand_map[case["id"]]
+                        if isinstance(entry, list):
+                            entry = {"candidates": entry}
+                        rec = run_verification_case(prepared, model_spec, cfg, entry,
+                                                    out_root, repeat=repeat)
+                except Exception as exc:
+                    rec = {
+                        "benchmark_version": BENCHMARK_VERSION,
+                        "track": args.track, "case_id": case["id"], "repeat": repeat,
+                        "completed": False, "status": "failed",
+                        "outcome_class": "infrastructure_error",
+                        "error_class": "infrastructure_error",
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "findings": [], "parser_repaired": False,
+                        "model": model_spec, "config": cfg,
+                    }
+                    if args.track in ("autonomous", "focused"):
+                        rec["score"] = score_case(
+                            case, [], adjudications=adj,
+                            review_status="unresolved", complete=False)
+                results.append(rec)
+                results_file.write(json.dumps(rec) + "\n")
+                results_file.flush()
+                print(json.dumps({
+                    "track": args.track, "case": case["id"], "repeat": repeat,
+                    "completed": rec.get("completed"),
+                    "review_status": rec.get("review_status"),
+                    "outcome_class": rec.get("outcome_class"),
+                    "findings": len(rec.get("findings") or []),
+                    "accuracy": rec.get("accuracy"),
+                    "wall_seconds": rec.get("wall_seconds"),
+                }), flush=True)
     summary = summarize_results(results, profile=args.profile)
     (out_root / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
     (out_root / "scorecard.md").write_text(render_scorecard(summary) + "\n")

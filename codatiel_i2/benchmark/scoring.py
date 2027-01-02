@@ -91,7 +91,7 @@ def match_expected_strict(expected_findings: Iterable[dict],
                           findings: Iterable[dict]) -> list[dict]:
     """Historical continuity score: same path, line ranges within ±5."""
     expected = list(expected_findings or [])
-    fs = list(findings or [])
+    fs = [f for f in (findings or []) if isinstance(f, dict)]
 
     def pair(exp: dict, f: dict) -> float | None:
         if str(f.get("path") or "") != str(exp.get("path") or ""):
@@ -126,7 +126,7 @@ def match_expected_issue_level(expected_findings: Iterable[dict],
                                token_overlap: float = ISSUE_TOKEN_OVERLAP) -> list[dict]:
     """Issue-level recall: same path and (semantic overlap or near+some overlap)."""
     expected = list(expected_findings or [])
-    fs = list(findings or [])
+    fs = [f for f in (findings or []) if isinstance(f, dict)]
 
     def pair(exp: dict, f: dict) -> float | None:
         if str(f.get("path") or "") != str(exp.get("path") or ""):
@@ -162,8 +162,11 @@ def match_expected_issue_level(expected_findings: Iterable[dict],
 
 
 def _adjudication_for(finding: dict,
-                      adjudications: Iterable[dict] | None) -> dict | None:
+                      adjudications: Iterable[dict] | None,
+                      case_id: str | None = None) -> dict | None:
     for adj in adjudications or []:
+        if adj.get("case_id") and case_id is not None and str(adj.get("case_id")) != str(case_id):
+            continue
         if adj.get("path") and str(adj.get("path")) != str(finding.get("path") or ""):
             continue
         if adj.get("line_start") is not None:
@@ -189,15 +192,34 @@ def _adjudication_for(finding: dict,
     return None
 
 
+def _issue_match_condition(exp: dict, f: dict) -> bool:
+    if str(f.get("path") or "") != str(exp.get("path") or ""):
+        return False
+    strict = _lines_overlap(exp, f, STRICT_LINE_TOLERANCE)
+    near = _lines_overlap(exp, f, ISSUE_LINE_TOLERANCE)
+    overlap = _text_overlap(exp, f)
+    return (strict or overlap >= ISSUE_TOKEN_OVERLAP
+            or (near and overlap >= ISSUE_NEAR_MIN_OVERLAP))
+
+
+def _matches_any_expectation(expected: list[dict], finding: dict) -> bool:
+    return any(_issue_match_condition(e, finding) for e in expected)
+
+
+def _matching_expected_indices(expected: list[dict], finding: dict) -> list[int]:
+    return [i for i, e in enumerate(expected) if _issue_match_condition(e, finding)]
+
+
 def classify_findings(expected_findings: Iterable[dict],
                       findings: Iterable[dict],
-                      adjudications: Iterable[dict] | None = None) -> list[dict]:
+                      adjudications: Iterable[dict] | None = None,
+                      case_id: str | None = None) -> list[dict]:
     """Classify every emitted finding without assuming unmatched=false-positive.
 
     Categories: expected, valid_novel, duplicate, incorrect, unresolved.
     """
     expected = list(expected_findings or [])
-    fs = list(findings or [])
+    fs = [f for f in (findings or []) if isinstance(f, dict)]
     strict = match_expected_strict(expected, fs)
     issue = match_expected_issue_level(expected, fs)
     per_finding: list[dict] = []
@@ -222,8 +244,18 @@ def classify_findings(expected_findings: Iterable[dict],
         elif key in seen_keys:
             category = "duplicate"
             rationale = f"duplicate of emitted finding {seen_keys[key]}"
+        elif _matches_any_expectation(expected, f):
+            # A differently worded re-emission of an already-matched expected
+            # issue is a duplicate, not a new unresolved finding.
+            hit_exps = _matching_expected_indices(expected, f)
+            if any(e in seen_expected for e in hit_exps):
+                category = "duplicate"
+                rationale = f"duplicate wording for already matched expected issue(s) {hit_exps}"
+            else:
+                category = "unresolved"
+                rationale = "unmatched; requires adjudication"
         else:
-            adj = _adjudication_for(f, adjudications)
+            adj = _adjudication_for(f, adjudications, case_id=case_id)
             if adj is not None:
                 status = str(adj.get("status") or "unresolved")
                 if status in ("valid_novel", "incorrect", "duplicate"):
@@ -257,7 +289,8 @@ def score_case(case: dict, findings: Iterable[dict],
     fs = list(findings or [])
     strict = match_expected_strict(expected, fs)
     issue = match_expected_issue_level(expected, fs)
-    classes = classify_findings(expected, fs, adjudications)
+    classes = classify_findings(expected, fs, adjudications,
+                                case_id=case.get("id"))
     counts = {c: sum(1 for x in classes if x["category"] == c)
               for c in ("expected", "valid_novel", "duplicate", "incorrect", "unresolved")}
     is_control = len(expected) == 0

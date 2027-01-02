@@ -89,13 +89,13 @@ def _is_contract_doc(path: str) -> bool:
 
 def _python_import_candidates(text: str) -> list[str]:
     out: list[str] = []
-    for m in re.finditer(r"^\s*from\s+(\.+)?([A-Za-z_][\w.]*)\s+import\b", text, re.M):
+    for m in re.finditer(r"^\s*from\s+(\.+)?([A-Za-z_][\w.]*)?\s+import\b", text, re.M):
         dots = len(m.group(1) or "")
-        mod = m.group(2).replace(".", "/")
+        mod = (m.group(2) or "").replace(".", "/")
         if dots:
-            prefix = "../" * max(0, dots - 1)
-            out.append(f"{prefix}{mod}.py")
-        else:
+            prefix = "./" if dots == 1 else "../" * (dots - 1)
+            out.append(f"{prefix}{mod}.py" if mod else f"{prefix}__init__.py")
+        elif mod:
             out.append(f"{mod}.py")
     for m in re.finditer(r"^\s*import\s+([A-Za-z_][\w.]*)", text, re.M):
         out.append(m.group(1).replace(".", "/") + ".py")
@@ -315,7 +315,9 @@ def build_focused_context(repo_root: Path | str, base_sha: str, head_sha: str,
                 line_end=len(text.splitlines()), priority=6,
                 max_chars=_MAX_DOC_CHARS, allow_truncate=True)
 
-    # Greedy deterministic inclusion by priority then path/line.
+    # Greedy deterministic inclusion by priority then path/line.  Blocks are
+    # materialized once so metadata hashes/coverage describe exactly the bytes
+    # shipped in the prompt.
     entries.sort(key=lambda e: (e["priority"], e["path"], e.get("line_start") or 0))
     header = (
         "FOCUSED REVIEW EVIDENCE PACK (deterministic context selection)\n"
@@ -327,53 +329,41 @@ def build_focused_context(repo_root: Path | str, base_sha: str, head_sha: str,
     used = len(header)
     included: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    chunks: list[str] = [header]
     for ent in entries:
         heading = (f"\n===== {ent['kind'].upper()} {ent['path']}"
                    + (f" lines {ent.get('line_start')}-{ent.get('line_end')}"
                       if ent.get("line_start") else "")
                    + " =====\n")
         body = ent["text"]
-        block = heading + body + "\n"
-        if used + len(block) > budget:
-            remaining = budget - used
-            if ent.get("allow_truncate") and remaining > len(heading) + 500:
-                body = body[:remaining - len(heading) - 2] + "…"
-                block = heading + body + "\n"
+        truncated = False
+        if used + len(heading) + len(body) + 1 > budget:
+            remaining = budget - used - len(heading) - 1
+            if ent.get("allow_truncate") and remaining > 500:
+                body = body[:remaining - 1] + "…"
+                truncated = True
             else:
                 skipped.append({"kind": ent["kind"], "path": ent["path"],
                                 "line_start": ent.get("line_start"),
                                 "line_end": ent.get("line_end")})
                 continue
-        inc_meta = {"kind": ent["kind"], "path": ent["path"],
-                    "line_start": ent.get("line_start"),
-                    "line_end": ent.get("line_end"), "chars": len(block),
-                    "sha256": hashlib.sha256(body.encode()).hexdigest()}
-        if ent.get("coverage_ranges"):
-            inc_meta["coverage_ranges"] = ent["coverage_ranges"]
-        included.append(inc_meta)
-        used += len(block)
-    # Reconstruct in deterministic included order.
-    parts = [header]
-    for ent in entries:
-        meta = next((m for m in included if m["kind"] == ent["kind"]
-                     and m["path"] == ent["path"]
-                     and m["line_start"] == ent.get("line_start")
-                     and m["line_end"] == ent.get("line_end")), None)
-        if meta is None:
+        block = heading + body + "\n"
+        if used + len(block) > budget:
+            skipped.append({"kind": ent["kind"], "path": ent["path"],
+                            "line_start": ent.get("line_start"),
+                            "line_end": ent.get("line_end")})
             continue
-        heading = (f"\n===== {ent['kind'].upper()} {ent['path']}"
-                   + (f" lines {ent.get('line_start')}-{ent.get('line_end')}"
-                      if ent.get("line_start") else "")
-                   + " =====\n")
-        # Recover truncated body length from included chars.
-        budget_for_body = meta["chars"] - len(heading) - 1
-        body = ent["text"]
-        if len(body) > budget_for_body:
-            body = body[:max(0, budget_for_body)]
-        parts.append(heading + body + "\n")
-    text = "".join(parts)
-    if len(text) > budget:
-        text = text[:budget]
+        chunks.append(block)
+        used += len(block)
+        meta = {"kind": ent["kind"], "path": ent["path"],
+                "line_start": ent.get("line_start"),
+                "line_end": ent.get("line_end"), "chars": len(block),
+                "truncated": truncated,
+                "sha256": hashlib.sha256(body.encode()).hexdigest()}
+        if ent.get("coverage_ranges") and not truncated:
+            meta["coverage_ranges"] = ent["coverage_ranges"]
+        included.append(meta)
+    text = "".join(chunks)
     return {
         "schema_version": "codatiel_i2.focused_context.v1",
         "base_sha": base_sha,
@@ -384,9 +374,8 @@ def build_focused_context(repo_root: Path | str, base_sha: str, head_sha: str,
         "budget_chars": budget,
         "included": included,
         "skipped": skipped,
-        "truncated": bool(skipped),
+        "truncated": bool(skipped or any(i.get("truncated") for i in included)),
     }
-
 
 def expected_location_coverage(bundle: dict[str, Any],
                                expected_findings: Iterable[dict],

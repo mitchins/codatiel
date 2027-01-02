@@ -5,6 +5,7 @@ Example:
   python benchmark/run_model_benchmark.py \
     --model-name qwen4 --model Qwen4-35B-A3B \
     --base-url http://192.168.2.216:8745/v1 \
+    --checkpoint Qwen4-35B-A3B --quantization UD-Q4_K_XL --engine "gufo 0.46.0" \
     --reasoning-effort off --seed 42 \
     --manifest /data/coding/codatiel-i2/regression-suite/manifest.json \
     --clones /data/coding/codatiel-i2/semdup-08/devstate/clones \
@@ -67,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("manifest, clones and candidate-set are required (flags or env vars)")
     if not args.all_cases and not args.case:
         args.all_cases = True
+    from codatiel_i2.benchmark import BENCHMARK_VERSION
     from codatiel_i2.benchmark.cli import main as cli_main
     out_root = Path(args.out)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -113,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
         sp = Path(outdir) / "summary.json"
         if sp.exists():
             summaries[track] = json.loads(sp.read_text())
-    combined = {"benchmark_version": "codatiel-benchmark-v2.1",
+    combined = {"benchmark_version": BENCHMARK_VERSION,
                 "profile": args.profile, "model_name": args.model_name,
                 "model": args.model, "tracks": summaries}
     (out_root / "combined-summary.json").write_text(json.dumps(combined, indent=1) + "\n")

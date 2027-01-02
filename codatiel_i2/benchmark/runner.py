@@ -196,13 +196,6 @@ def _autonomous_evidence_coverage(run_dir: Path,
         for ev in evs:
             if str(ev.get("path") or "") != path:
                 continue
-            ls = ev.get("line_start")
-            le = ev.get("line_end") or ls
-            if ls is None:
-                continue
-            if not (int(le) < es - 5 or int(ls) > ee + 5):
-                covered = True
-                break
             if ev.get("tool") == "diff_window" or ev.get("kind") in ("diff_hunk", "diff_window"):
                 ex = str(ev.get("excerpt") or "")
                 for m in re.finditer(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", ex, re.M):
@@ -210,7 +203,14 @@ def _autonomous_evidence_coverage(run_dir: Path,
                     if not (hs + hc - 1 < es - 5 or hs > ee + 5):
                         covered = True
                         break
+            ls = ev.get("line_start")
+            le = ev.get("line_end") or ls
             if covered:
+                break
+            if ls is None:
+                continue
+            if not (int(le) < es - 5 or int(ls) > ee + 5):
+                covered = True
                 break
         out.append({"expected_title": exp.get("title"), "expected_path": path,
                     "line_start": es, "line_end": ee, "covered": covered})
@@ -228,13 +228,17 @@ def run_autonomous_case(case: dict[str, Any], model_spec: dict[str, Any],
     from agents.model_settings import ModelSettings
     model = _make_autonomous_model(model_spec)
     settings_kwargs: dict[str, Any] = {}
+    extra = _extra_body(model_spec)
+    max_tokens_field = model_spec.get("max_tokens_field") or "max_tokens"
     if config.get("max_tokens") is not None:
-        settings_kwargs["max_tokens"] = config["max_tokens"]
+        if max_tokens_field == "max_completion_tokens":
+            extra["max_completion_tokens"] = config["max_tokens"]
+        else:
+            settings_kwargs["max_tokens"] = config["max_tokens"]
     sampling = model_spec.get("sampling") or {}
     for key in ("temperature", "top_p", "frequency_penalty", "presence_penalty"):
         if sampling.get(key) is not None:
             settings_kwargs[key] = sampling[key]
-    extra = _extra_body(model_spec)
     if extra:
         settings_kwargs["extra_body"] = extra
     settings = ModelSettings(**settings_kwargs) if settings_kwargs else None
@@ -271,7 +275,16 @@ def run_autonomous_case(case: dict[str, Any], model_spec: dict[str, Any],
     status = out.get("status") or metrics.get("status")
     review_status = parsed.get("status")
     completed = status == "complete" and review_status in ("finding", "silence")
-    findings = parsed.get("findings") if review_status == "finding" else []
+    findings = parsed.get("findings") if (completed and review_status == "finding") else []
+    stage = out.get("stage") or metrics.get("stage")
+    outcome_class = metrics.get("outcome_class") or out.get("outcome_class")
+    error_class = metrics.get("error_class") or out.get("error_class")
+    if not outcome_class:
+        if (status == "budget_refused" or "budget" in str(stage or "")):
+            outcome_class = "budget_ceiling" if ("ceiling" in str(stage) or status == "budget_refused") else "investigation_budget_exhausted"
+        elif status == "failed" or status == "error" or status is None:
+            outcome_class = "infrastructure_error"
+            error_class = error_class or "infrastructure_error"
     spend = metrics.get("spend") or {}
     usage = spend.get("usage") or {}
     fin = metrics.get("finalization") or {}
@@ -287,8 +300,8 @@ def run_autonomous_case(case: dict[str, Any], model_spec: dict[str, Any],
         "repeat": repeat,
         "run_dir": str(run_dir) if run_dir else None,
         "status": status,
-        "outcome_class": metrics.get("outcome_class") or out.get("outcome_class"),
-        "error_class": metrics.get("error_class") or out.get("error_class"),
+        "outcome_class": outcome_class,
+        "error_class": error_class,
         "review_status": review_status,
         "completed": completed,
         "completion_mode": completion_mode,
@@ -296,7 +309,10 @@ def run_autonomous_case(case: dict[str, Any], model_spec: dict[str, Any],
         "forced_completion": completion_mode == "forced",
         "findings": findings or [],
         "parse_errors": parse_errors,
-        "parser_repaired": any("lenient_control_chars" in str(e) for e in parse_errors),
+        "parser_repaired": any(any(tag in str(e) for tag in (
+            "lenient_control_chars", "repaired_trailing_json", "fence_strip"))
+            for e in parse_errors),
+        "prompt_version": metrics.get("instructions_version") or "canonical-minimal-0.1 + explicit budget guidance",
         "finalization": fin,
         "provider_finish_reasons": metrics.get("provider_finish_reasons") or [],
         "provider_performance": metrics.get("provider_performance"),
@@ -337,8 +353,8 @@ def run_focused_case(case: dict[str, Any], model_spec: dict[str, Any],
                         int(config.get("max_tokens", 8192)))
     parsed, parse_errors = _parse_output(call.get("content", ""))
     review_status = parsed.get("status")
-    findings = parsed.get("findings") if review_status == "finding" else []
     completed = review_status in ("finding", "silence")
+    findings = parsed.get("findings") if (completed and review_status == "finding") else []
     coverage = expected_location_coverage(bundle, case.get("expected_findings") or [])
     out_dir = out_root / "artifacts" / f"repeat-{repeat}" / str(case.get("id"))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -367,7 +383,9 @@ def run_focused_case(case: dict[str, Any], model_spec: dict[str, Any],
         "forced_completion": False,
         "findings": findings or [],
         "parse_errors": parse_errors,
-        "parser_repaired": any("lenient_control_chars" in str(e) for e in parse_errors),
+        "parser_repaired": any(any(tag in str(e) for tag in (
+            "lenient_control_chars", "repaired_trailing_json", "fence_strip"))
+            for e in parse_errors),
         "finish_reason": call.get("finish_reason"),
         "prompt_tokens": call.get("prompt_tokens"),
         "generated_tokens": call.get("completion_tokens"),
@@ -415,13 +433,15 @@ def _verification_user(context_text: str, candidates: list[dict[str, Any]]) -> s
 
 
 def _parse_decisions(text: str) -> tuple[dict, list[str]]:
-    s = (text or "").strip()
+    raw = (text or "").strip()
+    s = raw
+    warnings: list[str] = []
     if s.startswith("```"):
         s = s.strip("`")
         if s.startswith("json"):
             s = s[4:].lstrip()
+        warnings.append(f"fence_strip: removed ``` fences (raw length {len(raw)}, stripped length {len(s)})")
     parsed = None
-    warnings: list[str] = []
     candidates = [s]
     start = s.find("{")
     end = s.rfind("}")
@@ -430,15 +450,23 @@ def _parse_decisions(text: str) -> tuple[dict, list[str]]:
         if candidate != s:
             candidates.append(candidate)
     last_exc: Exception | None = None
-    for candidate in candidates:
+    for ci, candidate in enumerate(candidates):
         try:
             parsed = json.loads(candidate)
+            if ci > 0:
+                warnings.append(
+                    f"repaired_trailing_json: extracted valid JSON object from "
+                    f"prose+JSON (raw length {len(s)}, json length {len(candidate)})")
             break
         except Exception as exc:
             last_exc = exc
             if "control character" in str(exc).lower():
                 try:
                     parsed = json.loads(candidate, strict=False)
+                    if ci > 0:
+                        warnings.append(
+                            f"repaired_trailing_json: extracted valid JSON object from "
+                            f"prose+JSON (raw length {len(s)}, json length {len(candidate)})")
                     warnings.append(
                         "lenient_control_chars: accepted unescaped control "
                         "character(s) inside JSON string(s)")
@@ -466,13 +494,18 @@ def run_verification_case(case: dict[str, Any], model_spec: dict[str, Any],
         budget_chars=int(config.get("context_budget_chars", 120_000)),
         diff_context_lines=int(config.get("diff_context_lines", 25)))
     candidates = candidate_entry.get("candidates") or []
+    verification_user = _verification_user(bundle["text"], candidates)
     call = _direct_call(model_spec, VERIFICATION_SYSTEM,
-                        _verification_user(bundle["text"], candidates),
+                        verification_user,
                         int(config.get("max_tokens", 8192)))
     parsed, parse_errors = _parse_decisions(call.get("content", ""))
     decisions = parsed.get("decisions") or []
     by_id = {str(d.get("candidate_id")): d for d in decisions if isinstance(d, dict)}
     truth = {str(c.get("candidate_id")): c.get("truth") for c in candidates}
+    missing_decisions = [cid for cid in truth if str(cid) not in by_id]
+    if missing_decisions:
+        parse_errors = list(parse_errors) + [
+            "missing_candidate_decisions: " + ",".join(missing_decisions)]
     adjudicated = []
     for cid, true_label in truth.items():
         dec = by_id.get(str(cid))
@@ -490,7 +523,13 @@ def run_verification_case(case: dict[str, Any], model_spec: dict[str, Any],
     coverage = expected_location_coverage(bundle, case.get("expected_findings") or [])
     out_dir = out_root / "artifacts" / f"repeat-{repeat}" / str(case.get("id"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "verification_prompt.txt").write_text(bundle["text"])
+    (out_dir / "verification_prompt.txt").write_text(
+        VERIFICATION_SYSTEM + "\n\n" + verification_user)
+    (out_dir / "context_manifest.json").write_text(json.dumps({
+        "included": bundle["included"], "skipped": bundle["skipped"],
+        "chars": bundle["chars"], "budget_chars": bundle["budget_chars"],
+        "candidates": [{k: v for k, v in c.items() if k != "truth"}
+                       for c in candidates]}, indent=1))
     (out_dir / "response.json").write_text(json.dumps(call, indent=1))
     completed = not parse_errors
     if completed:
@@ -508,8 +547,11 @@ def run_verification_case(case: dict[str, Any], model_spec: dict[str, Any],
         "error_class": error_class,
         "completed": completed,
         "parse_errors": parse_errors,
+        "missing_decisions": missing_decisions,
         "parse_warnings": parsed.get("parse_warnings") or [],
-        "parser_repaired": any("lenient_control_chars" in str(e) for e in (parsed.get("parse_warnings") or [])),
+        "parser_repaired": any(any(tag in str(e) for tag in (
+            "lenient_control_chars", "repaired_trailing_json", "fence_strip"))
+            for e in (parsed.get("parse_warnings") or [])),
         "decisions": adjudicated,
         "correct_decisions": correct,
         "total_candidates": len(adjudicated),

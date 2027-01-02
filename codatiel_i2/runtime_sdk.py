@@ -168,6 +168,15 @@ def _recording_chat_model_class():
             self._provider_finish_reasons: list[dict[str, Any]] = []
             self._provider_performance: list[dict[str, Any]] = []
 
+        async def close(self) -> None:
+            client = getattr(self, "_client", None)
+            if client is not None:
+                closer = getattr(client, "close", None)
+                if callable(closer):
+                    result = closer()
+                    if inspect.isawaitable(result):
+                        await result
+
         async def _fetch_response(self, *args: Any, **kwargs: Any) -> Any:
             response = await super()._fetch_response(*args, **kwargs)
             if not isinstance(response, tuple):

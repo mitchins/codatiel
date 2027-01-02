@@ -187,6 +187,8 @@ def build_final_prompt(
     omitted_ids: list[str] = []
     used = 0
     truncated_any = False
+    evidence_heading = ("## Retained investigation evidence (actual tool outputs)\n")
+    evidence_remaining = max(0, evidence_budget - len(evidence_heading))
     for entry in unique:
         eid = entry.get("evidence_id")
         header_line = (
@@ -196,11 +198,11 @@ def build_final_prompt(
             f"{entry.get('revision') or entry.get('revision_sha') or '?'} lines "
             f"{entry.get('line_start')}-{entry.get('line_end')}\n"
         )
-        if used + len(header_line) > evidence_budget:
+        if used + len(header_line) > evidence_remaining:
             if eid:
                 omitted_ids.append(str(eid))
             continue
-        remaining = evidence_budget - used
+        remaining = evidence_remaining - used
         max_excerpt = max(0, remaining - len(header_line) - 80)
         if max_excerpt < _MIN_EVIDENCE_SNIPPET_CHARS:
             if eid:
@@ -236,21 +238,16 @@ def build_final_prompt(
             break
 
     if evidence_parts:
-        evidence_section = (
-            "## Retained investigation evidence (actual tool outputs)\n"
-            + "".join(evidence_parts)
-        )
+        evidence_section = evidence_heading + "".join(evidence_parts)
     else:
-        evidence_section = (
-            "## Retained investigation evidence (actual tool outputs)\n"
-            "No tool evidence content could be retained within the context budget.\n"
-        )
+        evidence_section = evidence_heading + "No tool evidence content could be retained within the context budget.\n"
 
     prompt = header + task_section + history_section + evidence_section + footer
-    if len(prompt) > budget:
-        # Only possible if the fixed schema itself exceeds an unusually tiny
-        # budget; preserve the schema and fail closed on evidence retention.
-        prompt = prompt[:budget]
+    budget_insufficient = len(prompt) > budget
+    if budget_insufficient:
+        # Never truncate the required schema/instructions; instead keep only the
+        # fixed header/footer and explicitly mark the budget insufficient.
+        prompt = header + footer
     meta = {
         "context_budget_chars": budget,
         "prompt_chars": len(prompt),
@@ -267,6 +264,7 @@ def build_final_prompt(
         "omitted_evidence_ids": list(dict.fromkeys(omitted_ids)),
         "truncated": bool(task_truncated or truncated_any or omitted_ids
                           or history_included < history_total),
+        "budget_insufficient": budget_insufficient,
     }
     return prompt, meta
 
@@ -297,7 +295,10 @@ def validate_final(f_parsed: dict, avail: list[str]) -> tuple[bool, str]:
         for ff in f_parsed.get("findings", []) or []:
             if not isinstance(ff, dict):
                 return False, "invalid_finding"
-            for eid in ff.get("evidence_ids", []) or []:
+            cited = ff.get("evidence_ids")
+            if not isinstance(cited, list) or not cited:
+                return False, "missing_evidence"
+            for eid in cited:
                 if str(eid) not in allowed:
                     return False, "missing_evidence"
     return True, str(status)

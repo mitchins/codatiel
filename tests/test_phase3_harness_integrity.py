@@ -383,3 +383,80 @@ def test_lenient_parse_repair_is_identifiable_in_service_metrics(tmp_path):
     assert any("lenient_control_chars" in e for e in metrics["parse_transformations"])
     mo = json.loads((Path(out["run_dir"]) / "model_output.json").read_text())
     assert mo["parser_repaired"] is True
+
+
+def test_recording_chat_model_close_closes_owned_async_openai_client():
+    model = runtime_sdk.gemma_model(model="test-model",
+                                    base_url="http://127.0.0.1:9/v1",
+                                    api_key="test-key")
+    assert model._client.is_closed() is False
+    with runtime_sdk.review_event_loop() as loop:
+        err = runtime_sdk.close_model_on_loop(model, loop)
+    assert err is None
+    assert model._client.is_closed() is True
+
+
+def test_zero_tool_finalization_cannot_become_complete(tmp_path):
+    repo = _repo(tmp_path)
+    model = LoopBoundModel([_final_response(_openai_json(summary="no tools"))])
+    out = _run(repo, model, tmp_path, max_turns=2, enable_final=True)
+    assert out["status"] == "incomplete_no_tool_use"
+    assert out["outcome_class"] == "incomplete_no_tool_use"
+    assert out.get("finalization") is None or not out["finalization"].get("attempted")
+
+
+def test_rejected_finalization_findings_are_not_model_output_findings(tmp_path):
+    # Finalization cites an unavailable evidence id -> invalid finalization.
+    repo = _repo(tmp_path)
+    bad_final = _openai_json(status="finding", findings=[{
+        "detector": "contracts", "title": "t", "path": "a.py",
+        "revision": "head", "line_start": 1, "line_end": 1,
+        "claim": "c", "evidence_ids": ["ev_" + "f" * 16],
+    }], summary="bad evidence")
+    model = LoopBoundModel([_tool_response(), _final_response(bad_final)])
+    out = _run(repo, model, tmp_path, max_turns=2, enable_final=True)
+    assert out["status"] == "unresolved_unparseable"
+    assert out["outcome_class"] == "invalid_output"
+    mo = json.loads((Path(out["run_dir"]) / "model_output.json").read_text())
+    assert mo["parsed"]["status"] == "unresolved"
+    assert mo["parsed"]["findings"] == []
+
+
+def test_finalization_budget_never_truncates_required_footer():
+    from codatiel_i2.final import build_final_prompt
+    evidence = [{"evidence_id": f"ev_{i:016x}", "kind": "source_excerpt",
+                 "tool": "read_file", "path": "big.py",
+                 "revision": "head", "line_start": 1, "line_end": 10,
+                 "excerpt": "x" * 10000} for i in range(5)]
+    prompt, meta = build_final_prompt(evidence, char_budget=2200,
+                                      original_task="task " * 300)
+    assert "## Final output required" in prompt
+    assert '"status":"finding"|"silence"|"inconclusive"' in prompt
+    assert len(prompt) <= 2200
+    assert meta["budget_insufficient"] is False
+
+
+def test_finalization_finding_without_evidence_is_rejected(tmp_path):
+    repo = _repo(tmp_path)
+    bad_final = _openai_json(status="finding", findings=[{
+        "detector": "contracts", "title": "t", "path": "a.py",
+        "revision": "head", "line_start": 1, "line_end": 1,
+        "claim": "c", "evidence_ids": [],
+    }], summary="no evidence ids")
+    model = LoopBoundModel([_tool_response(), _final_response(bad_final)])
+    out = _run(repo, model, tmp_path, max_turns=2, enable_final=True)
+    assert out["status"] == "unresolved_unparseable"
+    assert out["outcome_class"] == "invalid_output"
+
+
+def test_silence_with_findings_is_invalid_output(tmp_path):
+    repo = _repo(tmp_path)
+    bad = _openai_json(status="silence", findings=[{
+        "detector": "contracts", "title": "t", "path": "a.py",
+        "revision": "head", "line_start": 1, "line_end": 1,
+        "claim": "c", "evidence_ids": [],
+    }], summary="contradiction")
+    model = LoopBoundModel([_tool_response(), _final_response(bad)])
+    out = _run(repo, model, tmp_path, max_turns=5)
+    assert out["status"] == "unresolved_unparseable"
+    assert out["outcome_class"] == "invalid_output"

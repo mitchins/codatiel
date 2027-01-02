@@ -293,3 +293,104 @@ def test_issue_level_never_below_strict_match():
                   "path": "a.py", "line_start": 11, "line_end": 11}
     assert match_expected_strict(exp, [strict_hit])[0]["matched"] is True
     assert match_expected_issue_level(exp, [strict_hit])[0]["matched"] is True
+
+
+def test_rescore_writes_copy_and_preserves_original(tmp_path):
+    import json
+    from codatiel_i2.benchmark.cli import main as cli_main
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"cases": [{"id": "c", "repo": "r", "pr": 1,
+                                                "base_sha": "a" * 40, "head_sha": "b" * 40,
+                                                "expected_findings": []}]}))
+    results_dir = tmp_path / "orig"
+    results_dir.mkdir()
+    original = json.dumps({"track": "focused", "case_id": "c", "completed": True,
+                           "review_status": "silence", "findings": [], "score": {}}) + "\n"
+    results = results_dir / "results.jsonl"
+    results.write_text(original)
+    out = tmp_path / "rescored"
+    rc = cli_main(["rescore", "--results", str(results), "--manifest", str(manifest),
+                   "--out", str(out)])
+    assert rc == 0
+    assert results.read_text() == original
+    assert (out / "results.jsonl").exists()
+    assert (out / "summary.json").exists()
+    try:
+        cli_main(["rescore", "--results", str(results), "--manifest", str(manifest),
+                  "--out", str(results_dir)])
+    except SystemExit as exc:
+        assert "refuses to overwrite" in str(exc)
+    else:
+        raise AssertionError("in-place rescore was not refused")
+
+
+def test_standardised_profile_rejects_resource_overrides():
+    from codatiel_i2.benchmark.cli import _validate_profile_config, STANDARDISED_CONFIGS
+    _validate_profile_config("focused", dict(STANDARDISED_CONFIGS["focused"]), "standardised")
+    bad = dict(STANDARDISED_CONFIGS["focused"])
+    bad["max_tokens"] = 4096
+    try:
+        _validate_profile_config("focused", bad, "standardised")
+    except SystemExit as exc:
+        assert "forbids" in str(exc)
+    else:
+        raise AssertionError("standardised override accepted")
+    _validate_profile_config("focused", bad, "model-optimised")
+
+
+def test_candidate_map_preserves_version(tmp_path):
+    import json
+    from codatiel_i2.benchmark.cli import _candidate_map
+    p = tmp_path / "cand.json"
+    p.write_text(json.dumps({"version": "v-test", "cases": {"c": {"candidates": []}}}))
+    m = _candidate_map(p)
+    assert m["c"]["version"] == "v-test"
+
+
+def test_cli_catches_per_case_exception_and_writes_infra_record(tmp_path, monkeypatch):
+    import json
+    from codatiel_i2.benchmark import cli as cli_mod
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"cases": [
+        {"id": "a", "repo": "r", "pr": 1, "base_sha": "a" * 40,
+         "head_sha": "b" * 40, "expected_findings": []},
+        {"id": "b", "repo": "r", "pr": 2, "base_sha": "a" * 40,
+         "head_sha": "c" * 40, "expected_findings": []},
+    ]}))
+    out = tmp_path / "out"
+
+    def fake_run(prepared, model_spec, cfg, out_root, repeat=0):
+        if prepared["id"] == "a":
+            raise RuntimeError("simulated transport failure")
+        return {"benchmark_version": "codatiel-benchmark-v2.1", "track": "focused",
+                "case_id": "b", "repeat": repeat, "completed": True,
+                "review_status": "silence", "outcome_class": "complete",
+                "error_class": None, "findings": [], "parser_repaired": False,
+                "model": {"name": "m", "model": "x"}, "config": cfg,
+                "prompt_version": "focused-review-v2.0", "wall_seconds": 0.1,
+                "prompt_tokens": 1, "generated_tokens": 1, "reasoning_tokens": 0}
+
+    monkeypatch.setattr(cli_mod, "run_focused_case", fake_run)
+    monkeypatch.setattr(cli_mod, "prepare_case", lambda case, clones: case)
+    rc = cli_mod.main([
+        "run", "--track", "focused", "--manifest", str(manifest),
+        "--clones", str(tmp_path), "--all-cases", "--model-name", "m",
+        "--model", "x", "--base-url", "http://127.0.0.1:9/v1",
+        "--profile", "model-optimised", "--out", str(out),
+    ])
+    assert rc == 0
+    rows = [json.loads(l) for l in (out / "results.jsonl").read_text().splitlines() if l.strip()]
+    assert len(rows) == 2
+    bad = next(r for r in rows if r["case_id"] == "a")
+    assert bad["outcome_class"] == "infrastructure_error"
+    assert bad["error_class"] == "infrastructure_error"
+    assert "simulated transport failure" in bad["error"]
+
+
+def test_scoring_ignores_non_object_findings_without_crashing():
+    exp = [{"title": "limit changed", "path": "a.py", "line_start": 1, "line_end": 2}]
+    sc = score_case({"id": "c", "expected_findings": exp},
+                    ["not a dict", _finding("a.py", 1)],  # type: ignore[list-item]
+                    review_status="finding", complete=True)
+    assert sc["expected_total"] == 1
+    assert sc["counts"]["expected"] == 1
