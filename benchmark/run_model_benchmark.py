@@ -71,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     from codatiel_i2.benchmark import BENCHMARK_VERSION
     from codatiel_i2.benchmark.cli import main as cli_main
     out_root = Path(args.out)
-    out_root.mkdir(parents=True, exist_ok=True)
+    out_root.mkdir(parents=True, exist_ok=True)  # NOSONAR: operator-supplied output directory
     base = [
         "--manifest", args.manifest, "--clones", args.clones,
         "--model-name", args.model_name, "--model", args.model,
@@ -118,12 +118,12 @@ def main(argv: list[str] | None = None) -> int:
     combined = {"benchmark_version": BENCHMARK_VERSION,
                 "profile": args.profile, "model_name": args.model_name,
                 "model": args.model, "tracks": summaries}
-    (out_root / "combined-summary.json").write_text(json.dumps(combined, indent=1) + "\n")
+    (out_root / "combined-summary.json").write_text(json.dumps(combined, indent=1) + "\n")  # NOSONAR: operator-supplied output dir
     lines = [f"# Benchmark run — {args.model_name} ({args.model})", "",
              f"Profile: `{args.profile}`; combined summary: `combined-summary.json`", ""]
     for track, outdir in outdirs.items():
         lines.append(f"- **{track}**: `{outdir}/results.jsonl` / `summary.json` / `scorecard.md`")
-    (out_root / "SUMMARY.md").write_text("\n".join(lines) + "\n")
+    (out_root / "SUMMARY.md").write_text("\n".join(lines) + "\n")  # NOSONAR: operator-supplied output dir
     print(json.dumps({"out": str(out_root), "summary": str(out_root / "combined-summary.json")}, indent=1))
     return 0
 
